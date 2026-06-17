@@ -1,0 +1,60 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+env/
+.Python
+
+# Environment — never commit secrets
+.env
+*.env
+!.env.example
+
+# ML artefacts — too large for git; use DagsHub / MLflow for storage
+ml/onnx/*.onnx
+ml/data/
+*.pkl
+*.joblib
+*.pt
+*.pth
+
+# Notebooks checkpoints
+**/.ipynb_checkpoints/
+
+# Docker volumes
+.docker/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test coverage
+.coverage
+htmlcov/
+.pytest_cache/
+*.xml
+
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/build/
+frontend/.next/
+
+# Logs
+logs/
+*.log
+
+# k8s secrets (never commit)
+infra/k8s/secrets*.yaml

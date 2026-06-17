@@ -1,0 +1,62 @@
+"""Database utilities — PostgreSQL schema creation and dependency injection."""
+import asyncpg
+from fastapi import Request
+
+
+async def create_tables(pool: asyncpg.Pool) -> None:
+    """Idempotent schema migration. Safe to run on every startup."""
+    async with pool.acquire() as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS services (
+                id          VARCHAR(64)  PRIMARY KEY,
+                name        VARCHAR(128) NOT NULL,
+                first_seen  TIMESTAMPTZ  DEFAULT NOW(),
+                last_seen   TIMESTAMPTZ  DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS metrics_history (
+                id                    BIGSERIAL    PRIMARY KEY,
+                service_id            VARCHAR(64)  NOT NULL,
+                timestamp             TIMESTAMPTZ  NOT NULL,
+                cpu_percent           FLOAT,
+                memory_percent        FLOAT,
+                memory_mb             FLOAT,
+                host_cpu_percent      FLOAT,
+                host_memory_percent   FLOAT,
+                num_threads           INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_metrics_svc_ts
+                ON metrics_history (service_id, timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS anomaly_events (
+                id              BIGSERIAL    PRIMARY KEY,
+                service_id      VARCHAR(64)  NOT NULL,
+                timestamp       TIMESTAMPTZ  NOT NULL,
+                event_type      VARCHAR(32)  NOT NULL,
+                anomaly_score   FLOAT        NOT NULL,
+                model_version   VARCHAR(64)  NOT NULL,
+                details         JSONB,
+                acknowledged    BOOLEAN      DEFAULT FALSE,
+                acknowledged_at TIMESTAMPTZ
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_anomaly_svc_ts
+                ON anomaly_events (service_id, timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS model_ab_results (
+                id                    BIGSERIAL   PRIMARY KEY,
+                service_id            VARCHAR(64) NOT NULL,
+                model_version         VARCHAR(64) NOT NULL,
+                anomaly_score         FLOAT       NOT NULL,
+                is_anomaly            BOOLEAN     NOT NULL,
+                inference_latency_ms  FLOAT       NOT NULL,
+                timestamp             TIMESTAMPTZ DEFAULT NOW()
+            );
+        """)
+
+
+async def get_db(request: Request) -> asyncpg.Connection:
+    """FastAPI dependency — yields a pooled connection."""
+    async with request.app.state.db_pool.acquire() as conn:
+        yield conn

@@ -1,0 +1,199 @@
+version: '3.8'
+
+services:
+
+  # ── Kafka Infrastructure ──────────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: sentinel-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: sentinel-kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"          # exposed to host (for local dev tools)
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # Two listeners: one for host access, one for inter-container
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 168     # 7-day event retention (key for replay)
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  # Kafka UI — visual topic browser, consumer lag monitor
+  kafdrop:
+    image: obsidiandynamics/kafdrop:latest
+    container_name: sentinel-kafdrop
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "9000:9000"
+    environment:
+      KAFKA_BROKERCONNECT: kafka:29092
+      JVM_OPTS: "-Xms32M -Xmx64M"
+
+  # ── Storage ───────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: sentinel-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: sentinel
+      POSTGRES_DB: sentinelai
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentinel -d sentinelai"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: sentinel-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Monitored Services (VRP-style mock) ───────────────────────────────────
+  # Each instance runs with a different ORDER_COUNT to simulate varied load:
+  #   group-small (1-5):  50-100 orders  → baseline
+  #   group-medium (6-10): 200-300 orders → moderate load
+  #   group-heavy (11-15): 400 orders    → heavy load
+  #   group-stress (16-20): 500+ orders  → stress zone
+  mock-service:
+    build:
+      context: ./services/mock-service
+      dockerfile: Dockerfile
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:29092
+      DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
+      ANOMALY_RATE: "0.04"          # 4% natural anomaly rate
+    deploy:
+      replicas: 5                   # start with 5; scale up with: docker compose up --scale mock-service=20
+
+  # ── Pipeline Consumers ────────────────────────────────────────────────────
+  # Three independent consumers on the same Kafka topics.
+  # Each has its own consumer group → reads from offset 0 independently.
+
+  archiver-consumer:
+    build:
+      context: ./pipeline
+      dockerfile: Dockerfile
+    command: python -m consumers.archiver_consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:29092
+      DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
+
+  threshold-alerter:
+    build:
+      context: ./pipeline
+      dockerfile: Dockerfile
+    command: python -m consumers.threshold_alerter
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:29092
+      DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
+      CPU_THRESHOLD: "85"
+      MEMORY_THRESHOLD: "90"
+
+  ml-inference-consumer:
+    build:
+      context: ./pipeline
+      dockerfile: Dockerfile
+    command: python -m consumers.ml_inference_consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:29092
+      DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
+      REDIS_URL: redis://redis:6379
+      MODEL_A_VERSION: isolation_forest_v1
+      MODEL_B_VERSION: lstm_v1
+      AB_SPLIT_PERCENT: "50"        # 50% to model A, 50% to model B
+
+  # ── API ───────────────────────────────────────────────────────────────────
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
+      REDIS_URL: redis://redis:6379
+      SECRET_KEY: "dev-secret-key-change-in-production"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # ── Frontend ──────────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    environment:
+      VITE_API_URL: http://localhost:8000
+      VITE_WS_URL: ws://localhost:8000
+
+volumes:
+  postgres_data:
+
+networks:
+  default:
+    name: sentinelai-network
