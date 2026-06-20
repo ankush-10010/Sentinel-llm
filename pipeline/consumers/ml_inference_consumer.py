@@ -59,6 +59,19 @@ def run_inference(session, features: np.ndarray) -> tuple[float, float]:
     """Run ONNX inference. Returns (score, latency_ms)."""
     t0 = time.perf_counter()
     input_name = session.get_inputs()[0].name
+    
+    # Ensure float32 (ONNX models strictly require this)
+    if features.dtype != np.float32:
+        features = features.astype(np.float32)
+
+    # If the model is an LSTM, it expects a 3D input (batch, seq_len, features)
+    input_shape = session.get_inputs()[0].shape
+    if len(input_shape) == 3 and len(features.shape) == 2:
+        # ONNX requires seq_len = 10 as per the model's static graph
+        # Since we only have 1 event, we repeat it 10 times to satisfy the LSTM shape
+        features = np.expand_dims(features, axis=1)
+        features = np.repeat(features, 10, axis=1)
+
     result = session.run(None, {input_name: features})
     latency_ms = (time.perf_counter() - t0) * 1000
 

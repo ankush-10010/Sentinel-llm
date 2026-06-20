@@ -155,6 +155,8 @@ services:
       MODEL_A_VERSION: isolation_forest_v1
       MODEL_B_VERSION: lstm_v1
       AB_SPLIT_PERCENT: "50"        # 50% to model A, 50% to model B
+    volumes:
+      - ./ml/onnx:/app/ml/onnx
 
   # ── API ───────────────────────────────────────────────────────────────────
   api:

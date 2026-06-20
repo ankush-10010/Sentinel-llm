@@ -17,12 +17,16 @@ env/
 !.env.example
 
 # ML artefacts — too large for git; use DagsHub / MLflow for storage
-ml/onnx/*.onnx
+*.onnx
+ml/onnx/
 ml/data/
 *.pkl
 *.joblib
 *.pt
 *.pth
+ml/notebooks/distilbert_onnx/
+ml/notebooks/distillbert_finetune/
+ml/notebooks/lstm_v1.pth
 
 # Notebooks checkpoints
 **/.ipynb_checkpoints/
