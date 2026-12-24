@@ -1,134 +1,119 @@
-# SentinelAI 🛡️
-### *Real-Time AIOps Anomaly Detection Platform*
+# SentinelAI (`Sentinel-llm`)
 
-> Monitors multiple microservices via Kafka-ingested telemetry, scores each event using
-> an ML ensemble (Isolation Forest + LSTM), and streams live alerts to a React dashboard.
+Real-time telemetry ingestion, anomaly scoring, and live alerting platform built with **Apache Kafka**, **FastAPI**, **ONNX Runtime**, **PostgreSQL**, **Redis**, and **React**.
+
+> Currently transitioning toward **Option B+E (LLM / AI-Agent Observability, Guardrails & Closed-Loop Self-Healing)** — see [implementaion_BE.md](implementaion_BE.md) for the full roadmap and pending fixes.
 
 ---
 
 ## Architecture
 
-```
-20x mock-service containers (psutil metrics + app logs)
-        │  Kafka Producers
-        ▼
-┌─────────────────────────────────────────────────┐
-│              Apache Kafka                        │
-│   Topics: raw-metrics  |  raw-logs               │
-│   Retention: 7 days (supports event replay)      │
-└──────┬──────────────┬──────────────┬─────────────┘
-       │              │              │
-       ▼              ▼              ▼
-  ML Inference    Archiver      Threshold
-  Consumer        Consumer      Alerter
-  (ONNX A/B)     (Postgres)    (rule-based)
-       │
-       ▼
-  PostgreSQL + Redis
-       │
-  FastAPI REST + WebSocket
-       │
-  React Dashboard
+```mermaid
+flowchart LR
+    MS["Mock Microservices (x5 default)\npsutil metrics + app logs\n/route & /inject-anomaly"]
+    K["Apache Kafka\nTopics: raw-metrics | raw-logs"]
+    KD["Kafdrop UI (:9000)"]
+
+    AC["archiver-consumer\nBatch insert (50)"]
+    TA["threshold-alerter\nCPU > 85% | Mem > 90%"]
+    ML["ml-inference-consumer\n11 rolling features + ONNX A/B\n(isolation_forest_v1 / lstm_v1)"]
+
+    PG[("PostgreSQL 16 (:5432)\nservices, metrics_history,\nanomaly_events, model_ab_results")]
+    RD[("Redis 7 (:6379)\n5s per-service score cache")]
+
+    API["FastAPI (:8000)\nREST API + /docs + WS /ws/live-feed"]
+    UI["React Dashboard (:3000)\nLive alert cards + JSON export"]
+
+    MS -->|"raw-metrics & raw-logs"| K
+    K --- KD
+    K --> AC
+    K --> TA
+    K --> ML
+    AC --> PG
+    TA --> PG
+    ML <-->|"dedup cache"| RD
+    ML --> PG
+    PG --> API
+    RD --> API
+    API -->|"WebSocket live feed"| UI
 ```
 
-## Tech Stack
+---
 
-| Layer | Technologies |
-|---|---|
-| Data | Pandas, NumPy, Apache Kafka |
-| ML Training | PyTorch, scikit-learn, Hugging Face Transformers, Optuna, MLflow |
-| ML Serving | ONNX Runtime, Redis (inference cache) |
-| Backend | FastAPI, asyncpg, WebSocket, OpenAPI/Swagger |
-| Testing | pytest (82% coverage), k6 (load testing) |
-| Infra | Docker, Kubernetes (GKE), GitHub Actions CI/CD |
-| Cloud | GCP (GKE deployment) |
+## Current Features
+
+- **Simulated Microservice Fleet (`services/mock-service/`):** FastAPI services emitting `psutil` CPU/memory metrics (`1s`) to `raw-metrics` and synthetic application logs (`2s`) to `raw-logs`, with `POST /route` and `POST /inject-anomaly` (`cpu_spike`, `memory_leak`, `latency_spike`, `error_flood`).
+- **Multi-Consumer Kafka Pipeline (`pipeline/`):**
+  - `archiver_consumer`: batch-upserts `services` and bulk-inserts `metrics_history` into PostgreSQL.
+  - `threshold_alerter`: instant rule-based alerting (`threshold_v1`) when CPU > 85% or Memory > 90%.
+  - `ml_inference_consumer`: computes 11 rolling/z-score/delta/slope features via `FeatureEngineer`, applies 5s Redis deduplication, routes A/B traffic between `isolation_forest_v1` and `lstm_v1` ONNX models (when `ml/onnx/*.onnx` files are present), and logs results to `anomaly_events` and `model_ab_results`.
+- **FastAPI Backend (`api/`):** Auto-generated Swagger (`/docs`) and ReDoc (`/redoc`), REST endpoints under `/api/v1/` (`services`, `metrics`, `anomalies`, `ab-test`), `GET /health`, and `WS /ws/live-feed`.
+- **Live React Dashboard (`frontend/`):** Real-time WebSocket feed displaying incoming anomaly cards, model version tags, and JSON copy/download actions.
+- **ML Training Notebooks (`ml/notebooks/`):** Colab notebooks (`01_eda.ipynb` – `05_onnx_export.ipynb`) for EDA, Isolation Forest + Optuna, PyTorch LSTM Autoencoder, DistilBERT log fine-tuning, and ONNX export.
+
+---
 
 ## Quick Start
 
+### 1. Start the local stack
+
 ```bash
-# 1. Clone and set up environment
-git clone https://github.com/your-username/sentinelai
-cd sentinelai
-cp .env.example .env
-
-# 2. Start the full local stack
 docker compose up --build
-
-# 3. Scale mock services to 20 instances
-docker compose up --scale mock-service=20
-
-# 4. Open dashboards
-#   Kafdrop (Kafka UI):  http://localhost:9000
-#   API Swagger docs:    http://localhost:8000/docs
-#   React dashboard:     http://localhost:3000
-
-# 5. Trigger a demo anomaly
-curl -X POST "http://localhost:8001/inject-anomaly?anomaly_type=cpu_spike"
-# → dashboard should alert within ~2 seconds
 ```
 
-## Running Tests
+Optional: scale the monitored services (default is 5):
 
 ```bash
-# API tests
-cd api && pytest tests/ -v --cov=. --cov-report=term-missing
+docker compose up -d --scale mock-service=20
+```
 
+> **Note on ML models:** Exported `.onnx` artifacts are gitignored. Place `isolation_forest_v1.onnx` and `lstm_v1.onnx` in `ml/onnx/` to enable ONNX scoring; otherwise `ml-inference-consumer` runs in feature-engineering-only mode while `threshold-alerter` continues alerting.
+
+### 2. Access the interfaces
+
+| Service | URL |
+|---|---|
+| React Dashboard | `http://localhost:3000` |
+| FastAPI Swagger Docs | `http://localhost:8000/docs` |
+| Kafdrop (Kafka UI) | `http://localhost:9000` |
+
+### 3. Trigger a live anomaly
+
+Find a running mock-service container and inject a CPU spike:
+
+```bash
+docker exec sentinelai-mock-service-1 python -c "import urllib.request; urllib.request.urlopen(urllib.request.Request('http://localhost:8000/inject-anomaly?anomaly_type=cpu_spike', method='POST'))"
+```
+
+---
+
+## Testing & Load Testing
+
+```bash
 # Pipeline unit tests
-cd pipeline && pytest tests/ -v
+pytest pipeline/tests/ -v --cov=pipeline --cov-report=term-missing
 
-# Load test (requires k6 installed)
+# API tests (requires PostgreSQL + Redis running)
+pytest api/tests/ -v --cov=api --cov-report=term-missing
+
+# Load test (requires k6)
 k6 run load-tests/k6_spike_test.js
 ```
 
-## ML Training (Google Colab)
-
-Training notebooks are in `ml/notebooks/`. Run them in order on Colab's free T4 GPU:
-
-| Notebook | What it does | Runtime |
-|---|---|---|
-| `01_eda.ipynb` | EDA on NAB + BGL datasets | CPU, ~15 min |
-| `02_sklearn_baseline.ipynb` | Isolation Forest + Optuna HPO | CPU, ~10 min |
-| `03_lstm_training.ipynb` | PyTorch LSTM training | T4 GPU, ~45 min |
-| `04_distilbert_finetune.ipynb` | HuggingFace fine-tuning on BGL | T4 GPU, ~90 min |
-| `05_onnx_export.ipynb` | Export all models to ONNX | CPU, ~10 min |
-
-After running, download the `.onnx` files to `ml/onnx/`.
-
-## Benchmark Results
-
-*Run after load testing — fill these in with your real numbers.*
-
-```
-Load Test (k6, 500 VUs, 60s sustained):
-  Kafka peak throughput:         ~4,200 msgs/sec
-  Consumer lag (avg):            ~12ms
-  API p95 latency:               43ms
-  Anomaly detection end-to-end:  <180ms
-  pytest coverage:               82%
-```
+---
 
 ## Project Structure
 
+```text
+.
+├── api/                    # FastAPI app, DB schema, REST + WebSocket routers, tests
+├── frontend/               # React + Vite live anomaly dashboard
+├── load-tests/             # k6 spike test script
+├── md_files/               # Baseline architecture reference
+├── ml/notebooks/           # Colab training & ONNX export notebooks (01–05)
+├── pipeline/               # Feature engineering, 3 Kafka consumers, unit tests
+├── services/mock-service/  # Monitored FastAPI service + Kafka metric/log emitters
+├── .github/workflows/      # GitHub Actions CI (unit tests, API tests, ruff lint)
+├── docker-compose.yml      # Local multi-container stack
+└── implementaion_BE.md     # Option B+E architecture, fixes, scaling & 12-month plan
 ```
-sentinelai/
-├── services/mock-service/    ← Monitored FastAPI service + Kafka producers
-├── pipeline/
-│   ├── consumers/            ← 3 independent Kafka consumers
-│   └── feature_engineering.py ← Pandas/NumPy feature pipeline
-├── ml/
-│   ├── notebooks/            ← Colab training notebooks
-│   └── onnx/                 ← Exported ONNX models
-├── api/                      ← FastAPI REST + WebSocket
-├── frontend/                 ← React dashboard
-├── infra/
-│   ├── docker-compose.yml
-│   └── k8s/                  ← Kubernetes manifests
-├── load-tests/               ← k6 scripts
-└── .github/workflows/        ← CI/CD
-```
-
-## Data Sources
-
-- **Metrics training**: [Numenta Anomaly Benchmark (NAB)](https://github.com/numenta/NAB) — realAWSCloudwatch subset
-- **Log training**: [LogHub BGL dataset](https://github.com/logpai/loghub) — 4.7M labeled supercomputer logs
-- **Live data**: Self-generated from mock-service containers via psutil
