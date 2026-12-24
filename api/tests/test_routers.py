@@ -1,0 +1,103 @@
+"""Integration-style router tests using mocked asyncpg connections."""
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock
+
+import pytest
+from httpx import AsyncClient
+
+from api.db import get_db
+from api.main import app
+
+
+@pytest.fixture
+def mock_db():
+    """Override get_db dependency with a mock asyncpg connection."""
+    conn = AsyncMock()
+
+    async def _override():
+        yield conn
+
+    app.dependency_overrides[get_db] = _override
+    yield conn
+    app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_list_services(client: AsyncClient, mock_db):
+    now = datetime.now(UTC).isoformat()
+    mock_db.fetch.return_value = [
+        {"id": "svc-01", "name": "svc-01", "first_seen": now, "last_seen": now}
+    ]
+    response = await client.get("/api/v1/services/")
+    assert response.status_code == 200
+    assert response.json()[0]["id"] == "svc-01"
+
+
+@pytest.mark.asyncio
+async def test_get_service_found_and_not_found(client: AsyncClient, mock_db):
+    mock_db.fetchrow.return_value = {"id": "svc-01", "name": "svc-01"}
+    ok_resp = await client.get("/api/v1/services/svc-01")
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["id"] == "svc-01"
+
+    mock_db.fetchrow.return_value = None
+    missing_resp = await client.get("/api/v1/services/missing")
+    assert missing_resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_get_metrics_chronological_and_latest(client: AsyncClient, mock_db):
+    mock_db.fetch.return_value = [
+        {"service_id": "svc-01", "timestamp": "2026-01-01T00:02:00Z", "cpu_percent": 30.0},
+        {"service_id": "svc-01", "timestamp": "2026-01-01T00:01:00Z", "cpu_percent": 20.0},
+    ]
+    resp = await client.get("/api/v1/metrics/svc-01?limit=10")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert [row["cpu_percent"] for row in body] == [20.0, 30.0]
+
+    mock_db.fetch.return_value = [
+        {"service_id": "svc-01", "timestamp": "2026-01-01T00:02:00Z", "cpu_percent": 30.0}
+    ]
+    latest_resp = await client.get("/api/v1/metrics/")
+    assert latest_resp.status_code == 200
+    assert len(latest_resp.json()) == 1
+
+
+@pytest.mark.asyncio
+async def test_list_and_acknowledge_anomalies(client: AsyncClient, mock_db):
+    mock_db.fetch.return_value = [
+        {"id": 1, "service_id": "svc-01", "anomaly_score": 0.92, "acknowledged": False}
+    ]
+    resp = await client.get("/api/v1/anomalies/?service_id=svc-01&unacked_only=true")
+    assert resp.status_code == 200
+    assert resp.json()[0]["id"] == 1
+
+    mock_db.fetchrow.return_value = {"id": 1}
+    ack_ok = await client.post("/api/v1/anomalies/1/acknowledge")
+    assert ack_ok.status_code == 200
+    assert ack_ok.json() == {"id": 1, "acknowledged": True}
+
+    mock_db.fetchrow.return_value = None
+    ack_missing = await client.post("/api/v1/anomalies/999/acknowledge")
+    assert ack_missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_ab_test_endpoints(client: AsyncClient, mock_db):
+    mock_db.fetch.return_value = [
+        {"model_version": "isolation_forest_v1", "total_events": 100, "anomalies_detected": 4}
+    ]
+    res = await client.get("/api/v1/ab-test/results")
+    assert res.status_code == 200
+    assert res.json()[0]["model_version"] == "isolation_forest_v1"
+
+    mock_db.fetch.return_value = [
+        {"bucket": "2026-01-01T00:00:00Z", "model_version": "lstm_v1", "events": 25}
+    ]
+    timeline = await client.get("/api/v1/ab-test/timeline?bucket_minutes=5")
+    assert timeline.status_code == 200
+    assert timeline.json()[0]["events"] == 25
+
+    invalid = await client.get("/api/v1/ab-test/timeline?bucket_minutes=0")
+    assert invalid.status_code == 422
