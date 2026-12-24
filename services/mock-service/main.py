@@ -5,10 +5,9 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-
-from metrics_emitter import MetricsEmitter
 from log_emitter import LogEmitter
+from metrics_emitter import MetricsEmitter
+from pydantic import BaseModel
 
 # ── Logging setup ─────────────────────────────────────────────────────────────
 os.makedirs("logs", exist_ok=True)
@@ -120,7 +119,7 @@ async def inject_anomaly(anomaly_type: str = "cpu_spike"):
     elif anomaly_type == "memory_leak":
         logger.error(f"[ANOMALY INJECTED] Memory allocation spike on {SERVICE_ID}")
         # Allocate 100MB
-        _leak = [bytearray(1024 * 1024) for _ in range(100)]   # noqa: F841
+        _leak = [bytearray(1024 * 1024) for _ in range(100)]
         await asyncio.sleep(5)
         return {"injected": "memory_leak", "service_id": SERVICE_ID}
 

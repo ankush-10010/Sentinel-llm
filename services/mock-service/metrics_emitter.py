@@ -9,7 +9,7 @@ import os
 import time
 
 import psutil
-from confluent_kafka import Producer
+from confluent_kafka import KafkaException, Producer
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,7 @@ class MetricsEmitter:
                     on_delivery=self._on_delivery,
                 )
                 self.producer.poll(0)   # non-blocking flush of callback queue
-            except Exception as exc:
+            except (KafkaException, BufferError, OSError, TypeError, ValueError, psutil.Error) as exc:
                 logger.error(f"MetricsEmitter error: {exc}")
 
             await asyncio.sleep(interval)

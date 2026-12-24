@@ -10,7 +10,7 @@ import asyncio
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import asyncpg
 from confluent_kafka import Consumer, KafkaError
@@ -57,7 +57,7 @@ async def flush_to_postgres(pool: asyncpg.Pool, batch: list[dict]) -> None:
             [
                 (
                     m["service_id"],
-                    datetime.fromtimestamp(m["timestamp"], tz=timezone.utc),
+                    datetime.fromtimestamp(m["timestamp"], tz=UTC),
                     m.get("cpu_percent"),
                     m.get("memory_percent"),
                     m.get("memory_mb"),

@@ -12,14 +12,13 @@ import json
 import logging
 import os
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import asyncpg
 import numpy as np
 import redis.asyncio as aioredis
 from confluent_kafka import Consumer, KafkaError
-
 from feature_engineering import FeatureEngineer
 
 logging.basicConfig(
@@ -45,7 +44,7 @@ def load_onnx_session(model_path: Path):
         opts.inter_op_num_threads = 2
         opts.intra_op_num_threads = 2
         return ort.InferenceSession(str(model_path), opts)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - onnxruntime errors inherit from Exception directly
         logger.warning(f"Could not load ONNX model {model_path}: {exc}")
         return None
 
@@ -153,15 +152,14 @@ async def run() -> None:
             # Write to DB only if above anomaly threshold
             if score >= ANOMALY_THRESHOLD:
                 async with pool.acquire() as conn:
-                    event_id = await conn.fetchval(
+                    await conn.execute(
                         """
                         INSERT INTO anomaly_events
                             (service_id, timestamp, event_type, anomaly_score, model_version, details)
                         VALUES ($1, $2, 'metric', $3, $4, $5)
-                        RETURNING id
                         """,
                         service_id,
-                        datetime.fromtimestamp(metric["timestamp"], tz=timezone.utc),
+                        datetime.fromtimestamp(metric["timestamp"], tz=UTC),
                         score,
                         model_version,
                         json.dumps({

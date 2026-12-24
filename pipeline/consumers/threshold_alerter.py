@@ -14,7 +14,7 @@ import asyncio
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import asyncpg
 from confluent_kafka import Consumer, KafkaError
@@ -46,7 +46,7 @@ async def save_alert(pool: asyncpg.Pool, metric: dict, reason: str, score: float
             VALUES ($1, $2, 'metric', $3, 'threshold_v1', $4)
             """,
             metric["service_id"],
-            datetime.fromtimestamp(metric["timestamp"], tz=timezone.utc),
+            datetime.fromtimestamp(metric["timestamp"], tz=UTC),
             score,
             json.dumps({"reason": reason, "value": metric.get(reason.split(">")[0].strip())}),
         )

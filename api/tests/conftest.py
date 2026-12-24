@@ -1,8 +1,9 @@
 """pytest configuration and shared fixtures."""
 import asyncio
+
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient, ASGITransport
+from httpx import ASGITransport, AsyncClient
 
 from api.main import app
 

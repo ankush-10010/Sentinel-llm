@@ -1,5 +1,8 @@
-from fastapi import APIRouter, Depends, Query
+from typing import Annotated
+
 import asyncpg
+from fastapi import APIRouter, Depends, Query
+
 from api.db import get_db
 
 router = APIRouter(prefix="/metrics", tags=["Metrics"])
@@ -11,8 +14,8 @@ router = APIRouter(prefix="/metrics", tags=["Metrics"])
 )
 async def get_metrics(
     service_id: str,
+    db: Annotated[asyncpg.Connection, Depends(get_db)],
     limit: int = Query(120, ge=1, le=3600),
-    db: asyncpg.Connection = Depends(get_db),
 ):
     rows = await db.fetch(
         """
@@ -34,7 +37,7 @@ async def get_metrics(
     "/",
     summary="Get latest reading for each service (dashboard overview)",
 )
-async def get_latest_metrics(db: asyncpg.Connection = Depends(get_db)):
+async def get_latest_metrics(db: Annotated[asyncpg.Connection, Depends(get_db)]):
     rows = await db.fetch(
         """
         SELECT DISTINCT ON (service_id)

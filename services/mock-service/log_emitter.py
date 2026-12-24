@@ -10,7 +10,7 @@ import os
 import random
 import time
 
-from confluent_kafka import Producer
+from confluent_kafka import KafkaException, Producer
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +72,7 @@ class LogEmitter:
         while True:
             try:
                 self._emit()
-            except Exception as exc:
+            except (KafkaException, BufferError, OSError, TypeError, ValueError) as exc:
                 logger.error(f"LogEmitter error: {exc}")
             await asyncio.sleep(interval)
 

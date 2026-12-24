@@ -2,8 +2,11 @@
 A/B Test router — compares Model A vs Model B performance in production.
 Powers the model comparison panel on the React dashboard.
 """
-from fastapi import APIRouter, Depends
+from typing import Annotated
+
 import asyncpg
+from fastapi import APIRouter, Depends, Query
+
 from api.db import get_db
 
 router = APIRouter(prefix="/ab-test", tags=["A/B Testing"])
@@ -17,7 +20,7 @@ router = APIRouter(prefix="/ab-test", tags=["A/B Testing"])
         "Use this to decide which model to promote to production."
     ),
 )
-async def get_ab_results(db: asyncpg.Connection = Depends(get_db)):
+async def get_ab_results(db: Annotated[asyncpg.Connection, Depends(get_db)]):
     rows = await db.fetch(
         """
         SELECT
@@ -41,11 +44,11 @@ async def get_ab_results(db: asyncpg.Connection = Depends(get_db)):
     summary="Anomaly rate over time per model (for time-series chart)",
 )
 async def get_ab_timeline(
-    bucket_minutes: int = 5,
-    db: asyncpg.Connection = Depends(get_db),
+    db: Annotated[asyncpg.Connection, Depends(get_db)],
+    bucket_minutes: int = Query(5, ge=1, le=60),
 ):
     rows = await db.fetch(
-        f"""
+        """
         SELECT
             DATE_TRUNC('minute', timestamp) -
                 (EXTRACT(MINUTE FROM timestamp)::int % $1) * INTERVAL '1 minute'

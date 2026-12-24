@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, Any
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -86,9 +86,9 @@ class FeatureEngineer:
     def __init__(self, window_seconds: int = 60):
         self.window_seconds = window_seconds
         # Per-service rolling DataFrame
-        self._history: Dict[str, pd.DataFrame] = {}
+        self._history: dict[str, pd.DataFrame] = {}
 
-    def update(self, metric: Dict[str, Any]) -> FeatureVector:
+    def update(self, metric: dict[str, Any]) -> FeatureVector:
         service_id = metric["service_id"]
 
         # Init history for new services

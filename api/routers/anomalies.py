@@ -1,6 +1,8 @@
-from fastapi import APIRouter, Depends, Query
-from typing import Optional
+from typing import Annotated
+
 import asyncpg
+from fastapi import APIRouter, Depends, HTTPException, Query
+
 from api.db import get_db
 
 router = APIRouter(prefix="/anomalies", tags=["Anomalies"])
@@ -13,10 +15,10 @@ router = APIRouter(prefix="/anomalies", tags=["Anomalies"])
                 "Ordered by timestamp descending.",
 )
 async def list_anomalies(
+    db: Annotated[asyncpg.Connection, Depends(get_db)],
     limit: int = Query(50, ge=1, le=500),
-    service_id: Optional[str] = Query(None),
+    service_id: str | None = Query(None),
     unacked_only: bool = Query(False),
-    db: asyncpg.Connection = Depends(get_db),
 ):
     filters, params = [], []
     if service_id:
@@ -48,14 +50,17 @@ async def list_anomalies(
 )
 async def acknowledge(
     anomaly_id: int,
-    db: asyncpg.Connection = Depends(get_db),
+    db: Annotated[asyncpg.Connection, Depends(get_db)],
 ):
-    await db.execute(
+    row = await db.fetchrow(
         """
         UPDATE anomaly_events
         SET acknowledged = TRUE, acknowledged_at = NOW()
         WHERE id = $1
+        RETURNING id
         """,
         anomaly_id,
     )
+    if not row:
+        raise HTTPException(status_code=404, detail="Anomaly not found")
     return {"id": anomaly_id, "acknowledged": True}
