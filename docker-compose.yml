@@ -97,7 +97,6 @@ services:
         condition: service_healthy
     environment:
       KAFKA_BROKER: kafka:29092
-      DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
       ANOMALY_RATE: "0.04"          # 4% natural anomaly rate
     deploy:
       replicas: 5                   # start with 5; scale up with: docker compose up --scale mock-service=20

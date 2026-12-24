@@ -9,25 +9,12 @@ import asyncio
 import json
 import logging
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from api.db import get_db
 
 router = APIRouter(tags=["WebSocket"])
 logger = logging.getLogger(__name__)
 
 # Simple in-memory connection manager
 _connections: list[WebSocket] = []
-
-
-async def broadcast(message: dict):
-    """Send a message to all connected WebSocket clients."""
-    dead = []
-    for ws in _connections:
-        try:
-            await ws.send_json(message)
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        _connections.remove(ws)
 
 
 @router.websocket("/ws/live-feed")

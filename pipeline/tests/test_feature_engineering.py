@@ -1,6 +1,5 @@
 """Tests for feature engineering — pure unit tests, no I/O."""
 import numpy as np
-import pytest
 
 from pipeline.feature_engineering import FeatureEngineer, FeatureVector
 

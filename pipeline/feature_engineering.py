@@ -13,7 +13,7 @@ Used by: ml_inference_consumer.py
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, Any
 
 import numpy as np
