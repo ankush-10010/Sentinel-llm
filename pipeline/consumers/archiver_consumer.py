@@ -1,10 +1,8 @@
 """
-Archiver Consumer — Consumer Group 1 of 3 on `raw-metrics`.
+Archiver Consumer — Consumer Group 1 of 3 on `raw-metrics` & `raw-logs`.
 
-Reads every metric event from Kafka and batch-writes to PostgreSQL.
-Completely independent of the ML inference consumer — this demonstrates
-Kafka's multi-consumer value: archiver writes at batch speed while
-the ML consumer processes in real-time. Neither knows about the other.
+Reads metric and log events from Kafka and batch-writes them to separate
+PostgreSQL tables (`metrics_history` and `logs_history`).
 """
 import asyncio
 import json
@@ -32,11 +30,61 @@ async def get_pool() -> asyncpg.Pool:
     return await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=5)
 
 
-async def flush_to_postgres(pool: asyncpg.Pool, batch: list[dict]) -> None:
-    """Batch-insert metric readings. Also upserts service registry."""
+async def ensure_tables(pool: asyncpg.Pool) -> None:
+    """Ensure archiver target tables exist even if archiver boots before API."""
     async with pool.acquire() as conn:
-        # Upsert service registry
-        service_ids = list({m["service_id"] for m in batch})
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS services (
+                id          VARCHAR(64)  PRIMARY KEY,
+                name        VARCHAR(128) NOT NULL,
+                first_seen  TIMESTAMPTZ  DEFAULT NOW(),
+                last_seen   TIMESTAMPTZ  DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS metrics_history (
+                id                    BIGSERIAL    PRIMARY KEY,
+                service_id            VARCHAR(64)  NOT NULL,
+                timestamp             TIMESTAMPTZ  NOT NULL,
+                cpu_percent           FLOAT,
+                memory_percent        FLOAT,
+                memory_mb             FLOAT,
+                host_cpu_percent      FLOAT,
+                host_memory_percent   FLOAT,
+                num_threads           INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS logs_history (
+                id          BIGSERIAL    PRIMARY KEY,
+                service_id  VARCHAR(64)  NOT NULL,
+                timestamp   TIMESTAMPTZ  NOT NULL,
+                level       VARCHAR(16),
+                log_line    TEXT         NOT NULL,
+                true_label  VARCHAR(32)
+            );
+            """
+        )
+
+
+def route_record(topic: str, record: dict, metric_batch: list[dict], log_batch: list[dict]) -> None:
+    """Route a decoded Kafka message into the appropriate topic batch."""
+    if topic == "raw-logs" or ("log_line" in record and "cpu_percent" not in record):
+        log_batch.append(record)
+    else:
+        metric_batch.append(record)
+
+
+async def flush_to_postgres(
+    pool: asyncpg.Pool,
+    metric_batch: list[dict],
+    log_batch: list[dict],
+) -> None:
+    """Batch-insert metric and log readings and upsert the service registry."""
+    if not metric_batch and not log_batch:
+        return
+
+    async with pool.acquire() as conn:
+        service_ids = list({m["service_id"] for m in (*metric_batch, *log_batch)})
         await conn.executemany(
             """
             INSERT INTO services (id, name, last_seen)
@@ -46,33 +94,56 @@ async def flush_to_postgres(pool: asyncpg.Pool, batch: list[dict]) -> None:
             [(sid,) for sid in service_ids],
         )
 
-        # Bulk insert metrics
-        await conn.executemany(
-            """
-            INSERT INTO metrics_history
-                (service_id, timestamp, cpu_percent, memory_percent,
-                 memory_mb, host_cpu_percent, host_memory_percent, num_threads)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            """,
-            [
-                (
-                    m["service_id"],
-                    datetime.fromtimestamp(m["timestamp"], tz=UTC),
-                    m.get("cpu_percent"),
-                    m.get("memory_percent"),
-                    m.get("memory_mb"),
-                    m.get("host_cpu_percent"),
-                    m.get("host_memory_percent"),
-                    m.get("num_threads"),
-                )
-                for m in batch
-            ],
-        )
-    logger.info(f"Archived {len(batch)} metrics → PostgreSQL")
+        if metric_batch:
+            await conn.executemany(
+                """
+                INSERT INTO metrics_history
+                    (service_id, timestamp, cpu_percent, memory_percent,
+                     memory_mb, host_cpu_percent, host_memory_percent, num_threads)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                """,
+                [
+                    (
+                        m["service_id"],
+                        datetime.fromtimestamp(m["timestamp"], tz=UTC),
+                        m.get("cpu_percent"),
+                        m.get("memory_percent"),
+                        m.get("memory_mb"),
+                        m.get("host_cpu_percent"),
+                        m.get("host_memory_percent"),
+                        m.get("num_threads"),
+                    )
+                    for m in metric_batch
+                ],
+            )
+
+        if log_batch:
+            await conn.executemany(
+                """
+                INSERT INTO logs_history
+                    (service_id, timestamp, level, log_line, true_label)
+                VALUES ($1, $2, $3, $4, $5)
+                """,
+                [
+                    (
+                        entry["service_id"],
+                        datetime.fromtimestamp(entry["timestamp"], tz=UTC),
+                        entry.get("level"),
+                        entry.get("log_line", ""),
+                        entry.get("true_label"),
+                    )
+                    for entry in log_batch
+                ],
+            )
+
+    logger.info(
+        f"Archived {len(metric_batch)} metrics and {len(log_batch)} logs → PostgreSQL"
+    )
 
 
 async def run() -> None:
     pool = await get_pool()
+    await ensure_tables(pool)
 
     consumer = Consumer(
         {
@@ -86,17 +157,18 @@ async def run() -> None:
     consumer.subscribe(["raw-metrics", "raw-logs"])
     logger.info("Archiver consumer started — waiting for events …")
 
-    batch: list[dict] = []
+    metric_batch: list[dict] = []
+    log_batch: list[dict] = []
 
     try:
         while True:
-            msg = consumer.poll(timeout=1.0)
+            msg = await asyncio.to_thread(consumer.poll, 1.0)
 
             if msg is None:
-                # Flush partial batch on idle
-                if batch:
-                    await flush_to_postgres(pool, batch)
-                    batch.clear()
+                if metric_batch or log_batch:
+                    await flush_to_postgres(pool, metric_batch, log_batch)
+                    metric_batch.clear()
+                    log_batch.clear()
                 continue
 
             if msg.error():
@@ -106,20 +178,21 @@ async def run() -> None:
 
             try:
                 record = json.loads(msg.value().decode("utf-8"))
-                batch.append(record)
+                route_record(msg.topic(), record, metric_batch, log_batch)
             except json.JSONDecodeError as exc:
                 logger.warning(f"Malformed message skipped: {exc}")
                 continue
 
-            if len(batch) >= BATCH_SIZE:
-                await flush_to_postgres(pool, batch)
-                batch.clear()
+            if len(metric_batch) + len(log_batch) >= BATCH_SIZE:
+                await flush_to_postgres(pool, metric_batch, log_batch)
+                metric_batch.clear()
+                log_batch.clear()
 
     except asyncio.CancelledError:
         logger.info("Archiver shutting down …")
     finally:
-        if batch:
-            await flush_to_postgres(pool, batch)
+        if metric_batch or log_batch:
+            await flush_to_postgres(pool, metric_batch, log_batch)
         consumer.close()
         await pool.close()
 

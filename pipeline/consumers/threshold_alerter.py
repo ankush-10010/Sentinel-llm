@@ -71,7 +71,7 @@ async def run() -> None:
 
     try:
         while True:
-            msg = consumer.poll(timeout=0.5)
+            msg = await asyncio.to_thread(consumer.poll, 0.5)
             if msg is None:
                 continue
             if msg.error():

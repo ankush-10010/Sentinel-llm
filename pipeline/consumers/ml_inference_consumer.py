@@ -2,16 +2,19 @@
 ML Inference Consumer — Consumer Group 3 of 3 on `raw-metrics`.
 
 Runs feature engineering + ONNX model inference on every metric event.
-Implements A/B routing: Model A (Isolation Forest) vs Model B (LSTM).
-Writes scored anomaly events to PostgreSQL + caches in Redis.
+Implements deterministic A/B routing: Model A (Isolation Forest) vs Model B (LSTM).
+Writes scored anomaly events + A/B telemetry to PostgreSQL and caches in Redis.
 
 ONNX models are loaded once at startup — no model loading per event.
 """
 import asyncio
 import json
 import logging
+import math
 import os
 import time
+import zlib
+from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,7 +22,11 @@ import asyncpg
 import numpy as np
 import redis.asyncio as aioredis
 from confluent_kafka import Consumer, KafkaError
-from feature_engineering import FeatureEngineer
+
+try:
+    from pipeline.feature_engineering import FeatureEngineer
+except ImportError:
+    from feature_engineering import FeatureEngineer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,18 +35,24 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "localhost:9092")
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://sentinel:sentinel@localhost:5432/sentinelai")
+DATABASE_URL = os.getenv(
+    "DATABASE_URL", "postgresql://sentinel:sentinel@localhost:5432/sentinelai"
+)
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 AB_SPLIT_PERCENT = int(os.getenv("AB_SPLIT_PERCENT", "50"))
 
 MODEL_DIR = Path(__file__).parent.parent / "ml" / "onnx"
-ANOMALY_THRESHOLD = 0.65   # scores above this → anomaly event written to DB
+ANOMALY_THRESHOLD = 0.65
+LSTM_SEQ_LEN = 10
+LSTM_MSE_SCALE = float(os.getenv("LSTM_MSE_SCALE", "1.0"))
+MAX_SEQUENCE_BUFFERS = 5000
 
 
 def load_onnx_session(model_path: Path):
     """Load ONNX model. Returns None if model not yet trained."""
     try:
         import onnxruntime as ort
+
         opts = ort.SessionOptions()
         opts.inter_op_num_threads = 2
         opts.intra_op_num_threads = 2
@@ -49,42 +62,96 @@ def load_onnx_session(model_path: Path):
         return None
 
 
-def ab_route(service_id: str) -> str:
-    """Deterministic A/B routing by service_id hash."""
-    return "model_a" if hash(service_id) % 100 < AB_SPLIT_PERCENT else "model_b"
+def ab_route(service_id: str, split_percent: int = AB_SPLIT_PERCENT) -> str:
+    """Deterministic A/B routing using CRC32 (invariant across restarts)."""
+    bucket = zlib.crc32(service_id.encode("utf-8")) % 100
+    return "model_a" if bucket < split_percent else "model_b"
 
 
-def run_inference(session, features: np.ndarray) -> tuple[float, float]:
-    """Run ONNX inference. Returns (score, latency_ms)."""
+def prepare_model_input(
+    input_rank: int,
+    features: np.ndarray,
+    seq_buffer: deque[np.ndarray],
+    seq_len: int = LSTM_SEQ_LEN,
+) -> np.ndarray | None:
+    """
+    Prepare 2D features for IsolationForest or a sliding (1, seq_len, F) window for LSTM.
+    Returns None while a 3D sequence buffer is still warming up.
+    """
+    feat = features.astype(np.float32, copy=False)
+    if input_rank == 3:
+        seq_buffer.append(feat)
+        if len(seq_buffer) < seq_len:
+            return None
+        return np.concatenate(list(seq_buffer), axis=0)[np.newaxis, :, :]
+    return feat
+
+
+def compute_anomaly_score(
+    model_input: np.ndarray,
+    outputs: list[np.ndarray],
+    mse_scale: float = LSTM_MSE_SCALE,
+) -> float:
+    """
+    Convert raw ONNX outputs into a calibrated [0.0, 1.0] anomaly score.
+
+    - 3D autoencoder output: MSE reconstruction error mapped via 1 - exp(-mse / scale)
+    - sklearn IsolationForest (labels + decision scores): logistic map on inverted score
+    - Single scalar fallback: maps integer labels (-1/1) or clips continuous floats
+    """
+    primary = np.asarray(outputs[0])
+
+    if model_input.ndim == 3 and primary.shape == model_input.shape:
+        mse = float(np.mean((primary - model_input) ** 2))
+        scale = max(mse_scale, 1e-6)
+        return float(np.clip(1.0 - math.exp(-mse / scale), 0.0, 1.0))
+
+    if len(outputs) >= 2:
+        decision = float(np.asarray(outputs[1]).flatten()[0])
+        return float(np.clip(1.0 / (1.0 + math.exp(decision * 10.0)), 0.0, 1.0))
+
+    if np.issubdtype(primary.dtype, np.integer):
+        label = int(primary.flatten()[0])
+        return 0.9 if label == -1 else 0.1
+
+    return float(np.clip(primary.flatten()[0], 0.0, 1.0))
+
+
+def run_inference(
+    session,
+    features: np.ndarray,
+    seq_buffer: deque[np.ndarray],
+) -> tuple[float, float] | None:
+    """Run ONNX inference. Returns (score, latency_ms) or None if sequence is warming up."""
+    input_meta = session.get_inputs()[0]
+    model_input = prepare_model_input(len(input_meta.shape), features, seq_buffer)
+    if model_input is None:
+        return None
+
     t0 = time.perf_counter()
-    input_name = session.get_inputs()[0].name
-    
-    # Ensure float32 (ONNX models strictly require this)
-    if features.dtype != np.float32:
-        features = features.astype(np.float32)
-
-    # If the model is an LSTM, it expects a 3D input (batch, seq_len, features)
-    input_shape = session.get_inputs()[0].shape
-    if len(input_shape) == 3 and len(features.shape) == 2:
-        # ONNX requires seq_len = 10 as per the model's static graph
-        # Since we only have 1 event, we repeat it 10 times to satisfy the LSTM shape
-        features = np.expand_dims(features, axis=1)
-        features = np.repeat(features, 10, axis=1)
-
-    result = session.run(None, {input_name: features})
+    outputs = session.run(None, {input_meta.name: model_input})
     latency_ms = (time.perf_counter() - t0) * 1000
-
-    # Output: [[score]] for regression models, or decision function value
-    score = float(np.clip(result[0].flatten()[0], 0.0, 1.0))
+    score = compute_anomaly_score(model_input, outputs)
     return score, latency_ms
+
+
+def _get_seq_buffer(
+    buffers: dict[str, deque[np.ndarray]], service_id: str
+) -> deque[np.ndarray]:
+    if service_id not in buffers:
+        if len(buffers) >= MAX_SEQUENCE_BUFFERS:
+            oldest_key = next(iter(buffers))
+            del buffers[oldest_key]
+        buffers[service_id] = deque(maxlen=LSTM_SEQ_LEN)
+    return buffers[service_id]
 
 
 async def run() -> None:
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=5)
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
     feature_engineer = FeatureEngineer(window_seconds=60)
+    seq_buffers: dict[str, deque[np.ndarray]] = {}
 
-    # Load ONNX models at startup (None until trained in Colab)
     model_a = load_onnx_session(MODEL_DIR / "isolation_forest_v1.onnx")
     model_b = load_onnx_session(MODEL_DIR / "lstm_v1.onnx")
 
@@ -108,7 +175,7 @@ async def run() -> None:
 
     try:
         while True:
-            msg = consumer.poll(timeout=0.5)
+            msg = await asyncio.to_thread(consumer.poll, 0.5)
             if msg is None:
                 continue
             if msg.error():
@@ -123,16 +190,16 @@ async def run() -> None:
 
             service_id = metric["service_id"]
 
-            # Check Redis cache — skip if we scored this service in last 5s
+            # Feature engineering runs even during cache cooldown so sequence buffers stay accurate
+            fv = feature_engineer.update(metric)
+            features = fv.to_numpy()
+            seq_buf = _get_seq_buffer(seq_buffers, service_id)
+
+            # Check Redis cache — skip duplicate inference within 5s burst window
             cache_key = f"last_score:{service_id}"
             if await redis.exists(cache_key):
                 continue
 
-            # Feature engineering (Pandas/NumPy)
-            fv = feature_engineer.update(metric)
-            features = fv.to_numpy()
-
-            # A/B routing
             model_variant = ab_route(service_id)
             session = model_a if model_variant == "model_a" else model_b
             model_version = (
@@ -144,14 +211,16 @@ async def run() -> None:
             if session is None:
                 continue
 
-            score, latency_ms = run_inference(session, features)
+            inference = run_inference(session, features, seq_buf)
+            if inference is None:
+                continue
+            score, latency_ms = inference
 
-            # Cache result to avoid re-scoring same service in burst
             await redis.setex(cache_key, 5, str(score))
 
-            # Write to DB only if above anomaly threshold
-            if score >= ANOMALY_THRESHOLD:
-                async with pool.acquire() as conn:
+            is_anomaly = score >= ANOMALY_THRESHOLD
+            async with pool.acquire() as conn:
+                if is_anomaly:
                     await conn.execute(
                         """
                         INSERT INTO anomaly_events
@@ -162,27 +231,30 @@ async def run() -> None:
                         datetime.fromtimestamp(metric["timestamp"], tz=UTC),
                         score,
                         model_version,
-                        json.dumps({
-                            "cpu_z_score": fv.cpu_z_score,
-                            "memory_trend_slope": fv.memory_trend_slope,
-                            "memory_delta_mb": fv.memory_delta_mb,
-                        }),
+                        json.dumps(
+                            {
+                                "cpu_z_score": fv.cpu_z_score,
+                                "memory_trend_slope": fv.memory_trend_slope,
+                                "memory_delta_mb": fv.memory_delta_mb,
+                            }
+                        ),
                     )
 
-                    # Log A/B result for every event (not just anomalies)
-                    await conn.execute(
-                        """
-                        INSERT INTO model_ab_results
-                            (service_id, model_version, anomaly_score, is_anomaly, inference_latency_ms)
-                        VALUES ($1, $2, $3, $4, $5)
-                        """,
-                        service_id,
-                        model_version,
-                        score,
-                        score >= ANOMALY_THRESHOLD,
-                        latency_ms,
-                    )
+                # Log A/B result for every scored event (both normal and anomalous)
+                await conn.execute(
+                    """
+                    INSERT INTO model_ab_results
+                        (service_id, model_version, anomaly_score, is_anomaly, inference_latency_ms)
+                    VALUES ($1, $2, $3, $4, $5)
+                    """,
+                    service_id,
+                    model_version,
+                    score,
+                    is_anomaly,
+                    latency_ms,
+                )
 
+            if is_anomaly:
                 logger.warning(
                     f"ANOMALY [{service_id}] score={score:.3f} "
                     f"model={model_version} latency={latency_ms:.1f}ms"

@@ -11,16 +11,16 @@
 > Strictly verified against the repository on disk (post-cleanup). `[x]` indicates code that exists and is implemented today (even if it requires fixes listed in Section 2); `[ ]` indicates missing or incomplete work.
 
 ### Verified Implemented (`[x]`)
-- [x] **Local Docker Compose Infrastructure (`docker-compose.yml`)**: ZooKeeper (`confluentinc/cp-zookeeper:7.5.0`), Kafka (`confluentinc/cp-kafka:7.5.0`, 168h retention), Kafdrop (`:9000`), PostgreSQL 16 (`:5432`), Redis 7 (`:6379`), `mock-service` (`replicas: 5`), 3 pipeline consumers (`archiver-consumer`, `threshold-alerter`, `ml-inference-consumer`), `api` (`:8000`), and `frontend` (`:3000`).
+- [x] **Local Docker Compose Infrastructure (`docker-compose.yml`)**: Kafka in **KRaft mode** (`confluentinc/cp-kafka:7.5.0`, 168h retention, ZooKeeper removed), Kafdrop (`:9000`), PostgreSQL 16 (`:5432`), Redis 7 (`:6379`), `mock-service` (`replicas: 5`), 3 pipeline consumers (`archiver-consumer`, `threshold-alerter`, `ml-inference-consumer`), `api` (`:8000`), and `frontend` (`:3000` on Node 22).
 - [x] **Mock Service & Kafka Telemetry Emitters (`services/mock-service/`)**:
   - `main.py`: FastAPI lifespan starting `MetricsEmitter` and `LogEmitter`; endpoints `GET /health`, `POST /route` (VRP simulation), and `POST /inject-anomaly` (`cpu_spike`, `memory_leak`, `latency_spike`, `error_flood`).
   - `metrics_emitter.py`: emits `psutil` process/host metrics every `1.0s` to Kafka topic `raw-metrics`.
   - `log_emitter.py`: emits synthetic `NORMAL_LOGS` / `ANOMALY_LOGS` with ground-truth `true_label` every `2.0s` to Kafka topic `raw-logs`.
 - [x] **Feature Engineering Module (`pipeline/feature_engineering.py`)**: `FeatureVector` (11 features) and `FeatureEngineer` (`window_seconds=60`) computing rolling means, stds, z-scores, deltas, and linear memory trend slope; covered by 6 unit tests in `pipeline/tests/test_feature_engineering.py` (all 6 pass).
 - [x] **Rule-Based Threshold Alerter (`pipeline/consumers/threshold_alerter.py`)**: consumes `raw-metrics` and inserts `threshold_v1` alerts (`CPU > 85%`, `MEM > 90%`) into `anomaly_events`.
-- [x] **Archiver & ML Inference Consumer Skeletons (`pipeline/consumers/`)**:
-  - `archiver_consumer.py`: batch-upserts `services` and bulk-inserts `metrics_history` (`BATCH_SIZE=50`).
-  - `ml_inference_consumer.py`: loads ONNX sessions from `ml/onnx/` with graceful fallback when absent, deduplicates per-service scores in Redis (`last_score:{service_id}`, TTL 5s), routes A/B variants, and writes to `anomaly_events` + `model_ab_results`.
+- [x] **Archiver & ML Inference Consumers (`pipeline/consumers/`)**:
+  - `archiver_consumer.py`: routes `raw-metrics` → `metrics_history` and `raw-logs` → `logs_history` (`BATCH_SIZE=50`), upserts `services`, ensures tables exist on startup, and polls Kafka via `asyncio.to_thread`.
+  - `ml_inference_consumer.py`: loads ONNX sessions from `ml/onnx/` with graceful fallback when absent, deduplicates per-service scores in Redis (`last_score:{service_id}`, TTL 5s), uses deterministic `zlib.crc32` A/B routing, maintains bounded 10-step LSTM sequence buffers, computes calibrated MSE / IsolationForest scores, logs every scored event to `model_ab_results`, and polls via `asyncio.to_thread`.
 - [x] **FastAPI Backend & Idempotent Schema (`api/`)**:
   - `main.py` & `db.py`: `asyncpg` pool + `redis.asyncio` lifespan, CORS middleware, auto-generated `/docs` & `/redoc`, and idempotent `create_tables()` for `services`, `metrics_history`, `anomaly_events`, and `model_ab_results`.
   - Routers: `health.py` (`GET /health`), `services.py` (`GET /api/v1/services/`, `/{service_id}`), `metrics.py` (`GET /api/v1/metrics/`, `/{service_id}`), `anomalies.py` (`GET /api/v1/anomalies/`, `POST /{anomaly_id}/acknowledge`), `ab_test.py` (`GET /api/v1/ab-test/results`, `/timeline`), and `ws.py` (`WS /ws/live-feed`).
@@ -32,9 +32,9 @@
 ### Remaining Work (`[ ]`)
 - [ ] **Trained & Exported ONNX Artifacts (`ml/onnx/`)**: `ml/onnx/` does not exist in repo (ignored in `.gitignore`); `scaler_v1.onnx`, `isolation_forest_v1.onnx`, `lstm_v1.onnx`, and `distilbert_guardrail_int8.onnx` must be trained, parity-tested, and tracked via DagsHub/MLflow or local artifact store.
 - [ ] **Unified Training–Serving Feature Pipeline & Scaler Parity**: align notebook features (`hour`, `dayofweek`, `roll_mean_5/12/24`, etc.) with `FeatureVector`, export `StandardScaler` params/ONNX, and replace `FeatureEngineer`'s unbounded `Dict[str, pd.DataFrame]` with O(1) bounded ring buffers + TTL/LRU eviction.
-- [ ] **ML Inference Consumer Fixes**: replace 10× `np.repeat` LSTM hack with 10-step sliding sequence buffer, fix ONNX score extraction (LSTM sequence MSE & Isolation Forest decision score), fix non-deterministic `hash()`, fix `model_ab_results` logging indentation, and move blocking Kafka polls off the `asyncio` event loop.
-- [ ] **Archiver Consumer Log/Metric Separation**: stop writing `raw-logs` events into `metrics_history`; persist logs to a dedicated `logs_history` table.
-- [ ] **Kafka KRaft Migration**: remove `zookeeper` from `docker-compose.yml` and configure `cp-kafka` in KRaft mode.
+- [x] **ML Inference Consumer Core Fixes (Month 1)**: replaced 10× `np.repeat` LSTM hack with 10-step sliding sequence buffer, fixed ONNX score extraction (LSTM sequence MSE & IsolationForest decision score), switched to deterministic `zlib.crc32`, fixed `model_ab_results` logging indentation, and moved Kafka polls to `asyncio.to_thread` across all 3 consumers.
+- [x] **Archiver Consumer Log/Metric Separation (Month 1)**: separated `raw-logs` into `logs_history` table (`api/db.py` + `archiver_consumer.py`).
+- [x] **Kafka KRaft Migration (Month 1)**: removed `zookeeper` from `docker-compose.yml` and configured `cp-kafka:7.5.0` in KRaft mode.
 - [ ] **Option B+E LLM / AI-Agent Simulator**: replace VRP `/route` (`RouteRequest`, OR-Tools/ALNS) in `services/mock-service/` and `load-tests/k6_spike_test.js` with LLM/agent gateway simulation (TTFT, TPOT, token counts, tool-call depth, prompt-injection, PII, toxicity, and runaway agent-loop anomalies).
 - [ ] **DistilBERT Guardrail & Log Classifier Consumer**: add a dedicated consumer on `raw-logs` / `llm-telemetry` running quantized DistilBERT ONNX for prompt-injection, PII, toxicity, and LLM/agent error classification.
 - [ ] **Time-Window Metric + Log Incident Correlator**: correlate metric/latency spikes with log/guardrail anomalies over `[t - 30s, t + 30s]` per service/trace into an `incidents` table.

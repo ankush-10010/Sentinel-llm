@@ -29,6 +29,18 @@ async def create_tables(pool: asyncpg.Pool) -> None:
             CREATE INDEX IF NOT EXISTS idx_metrics_svc_ts
                 ON metrics_history (service_id, timestamp DESC);
 
+            CREATE TABLE IF NOT EXISTS logs_history (
+                id          BIGSERIAL    PRIMARY KEY,
+                service_id  VARCHAR(64)  NOT NULL,
+                timestamp   TIMESTAMPTZ  NOT NULL,
+                level       VARCHAR(16),
+                log_line    TEXT         NOT NULL,
+                true_label  VARCHAR(32)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_logs_svc_ts
+                ON logs_history (service_id, timestamp DESC);
+
             CREATE TABLE IF NOT EXISTS anomaly_events (
                 id              BIGSERIAL    PRIMARY KEY,
                 service_id      VARCHAR(64)  NOT NULL,
