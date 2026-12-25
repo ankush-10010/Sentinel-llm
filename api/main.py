@@ -18,6 +18,7 @@ from api.routers import (
     ab_test,
     anomalies,
     guardrails,
+    healing,
     health,
     incidents,
     metrics,
@@ -81,5 +82,6 @@ app.include_router(metrics.router, prefix="/api/v1")
 app.include_router(anomalies.router, prefix="/api/v1")
 app.include_router(guardrails.router, prefix="/api/v1")
 app.include_router(incidents.router, prefix="/api/v1")
+app.include_router(healing.router, prefix="/api/v1")
 app.include_router(ab_test.router, prefix="/api/v1")
 app.include_router(ws.router)
