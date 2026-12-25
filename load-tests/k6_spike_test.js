@@ -23,12 +23,13 @@ const BASE_URL = __ENV.BASE_URL || 'http://localhost:8000';
 const MOCK_URL = __ENV.MOCK_URL || 'http://localhost:8001';
 
 export default function () {
-  // Randomly pick a scenario
   const n = Math.random();
 
-  if (n < 0.4) {
-    routeRequest();
-  } else if (n < 0.7) {
+  if (n < 0.25) {
+    chatCompletionRequest();
+  } else if (n < 0.45) {
+    agentRunRequest();
+  } else if (n < 0.75) {
     getAnomalies();
   } else if (n < 0.9) {
     healthCheck();
@@ -39,20 +40,43 @@ export default function () {
   sleep(0.1);
 }
 
-function routeRequest() {
-  const orders = Math.floor(Math.random() * 450) + 50;  // 50–500 orders
-  const zones = ['delhi', 'mumbai', 'bangalore', 'chennai'];
-  const zone = zones[Math.floor(Math.random() * zones.length)];
+function chatCompletionRequest() {
+  const tenants = ['tenant-acme', 'tenant-fin', 'tenant-dev', 'tenant-support'];
+  const tenant_id = tenants[Math.floor(Math.random() * tenants.length)];
 
   const res = http.post(
-    `${MOCK_URL}/route`,
-    JSON.stringify({ orders, zone }),
+    `${MOCK_URL}/v1/chat/completions`,
+    JSON.stringify({
+      tenant_id,
+      model_name: 'gpt-4o-mini',
+      prompt: 'Summarize recent latency anomalies across active agents.',
+      max_tokens: 180,
+    }),
     { headers: { 'Content-Type': 'application/json' } }
   );
 
   const ok = check(res, {
-    'route 200': (r) => r.status === 200,
-    'has service_id': (r) => JSON.parse(r.body).service_id !== undefined,
+    'chat 200': (r) => r.status === 200,
+    'has trace_id': (r) => JSON.parse(r.body).trace_id !== undefined,
+  });
+  errorRate.add(!ok);
+}
+
+function agentRunRequest() {
+  const res = http.post(
+    `${MOCK_URL}/v1/agent/run`,
+    JSON.stringify({
+      tenant_id: 'tenant-acme',
+      task: 'Inspect active pod readiness and summarize alerts.',
+      max_steps: 5,
+      simulate_loop: Math.random() < 0.04,
+    }),
+    { headers: { 'Content-Type': 'application/json' } }
+  );
+
+  const ok = check(res, {
+    'agent 200': (r) => r.status === 200,
+    'has trace_id': (r) => JSON.parse(r.body).trace_id !== undefined,
   });
   errorRate.add(!ok);
 }
