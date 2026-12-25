@@ -167,6 +167,27 @@ services:
       INCIDENT_DEDUP_TTL_SEC: "60"
       CORRELATOR_BURST_MIN_EVENTS: "3"
 
+  self-healing-engine:
+    build:
+      context: ./pipeline
+      dockerfile: Dockerfile
+    command: python -m consumers.self_healing_engine
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:29092
+      DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
+      REDIS_URL: redis://redis:6379
+      HEALING_MODE: "shadow"
+      HEALING_COOLDOWN_SEC: "180"
+      HEALING_BLAST_RADIUS_CAP: "0.20"
+      HEALING_MAX_ACTIONS_5M: "10"
+
   ml-inference-consumer:
     build:
       context: ./pipeline
