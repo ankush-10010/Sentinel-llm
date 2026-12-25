@@ -247,15 +247,10 @@ async def run() -> None:
 
             service_id = metric["service_id"]
 
-            # Feature engineering runs even during cache cooldown so sequence buffers stay accurate
+            # Feature engineering and inference run on every tick so short spikes are never skipped
             fv = feature_engineer.update(metric)
             features = fv.to_numpy()
             seq_buf = _get_seq_buffer(seq_buffers, service_id)
-
-            # Check Redis cache — skip duplicate inference within 5s burst window
-            cache_key = f"last_score:{service_id}"
-            if await redis.exists(cache_key):
-                continue
 
             model_variant = ab_route(service_id)
             session = model_a if model_variant == "model_a" else model_b
@@ -282,7 +277,7 @@ async def run() -> None:
                 continue
             score, latency_ms = inference
 
-            await redis.setex(cache_key, 5, str(score))
+            await redis.setex(f"last_score:{service_id}", 5, str(score))
 
             is_anomaly = score >= ANOMALY_THRESHOLD
             ts = datetime.fromtimestamp(metric["timestamp"], tz=UTC)
@@ -291,9 +286,14 @@ async def run() -> None:
                 "memory_trend_slope": fv.memory_trend_slope,
                 "memory_delta_mb": fv.memory_delta_mb,
             }
+            should_alert = False
+            if is_anomaly:
+                cooldown_key = f"alert_cooldown:{service_id}:{model_version}"
+                should_alert = bool(await redis.set(cooldown_key, "1", ex=5, nx=True))
+
             event_id = None
             async with pool.acquire() as conn:
-                if is_anomaly:
+                if should_alert:
                     event_id = await conn.fetchval(
                         """
                         INSERT INTO anomaly_events
@@ -322,7 +322,7 @@ async def run() -> None:
                     latency_ms,
                 )
 
-            if is_anomaly:
+            if should_alert:
                 alert_payload = {
                     "id": event_id,
                     "service_id": service_id,

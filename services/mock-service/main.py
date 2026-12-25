@@ -299,8 +299,14 @@ async def inject_anomaly(anomaly_type: str = "agent_loop"):
         return {"injected": anomaly_type, "service_id": SERVICE_ID, "trace_id": trace_id}
 
     if anomaly_type == "cpu_spike":
-        logger.error(f"[ANOMALY INJECTED] CPU spike on {SERVICE_ID}")
-        [x**2 for x in range(8_000_000)]
+        logger.error(f"[ANOMALY INJECTED] Sustained CPU spike (~4s) on {SERVICE_ID}")
+
+        def _burn_cpu(duration_seconds: float = 4.0) -> None:
+            deadline = time.perf_counter() + duration_seconds
+            while time.perf_counter() < deadline:
+                _ = sum(x * x for x in range(100_000))
+
+        await asyncio.to_thread(_burn_cpu, 4.0)
         return {"injected": "cpu_spike", "service_id": SERVICE_ID}
 
     if anomaly_type == "memory_leak":
