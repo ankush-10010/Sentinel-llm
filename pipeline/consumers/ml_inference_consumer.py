@@ -62,6 +62,28 @@ def load_onnx_session(model_path: Path):
         return None
 
 
+def load_model_metadata(model_dir: Path) -> dict:
+    """Load optional calibration metadata (e.g., lstm_mse_scale) from model_dir."""
+    meta_path = model_dir / "model_metadata.json"
+    if not meta_path.exists():
+        return {}
+    try:
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning(f"Could not load model metadata {meta_path}: {exc}")
+        return {}
+
+
+def apply_scaler(scaler_session, features: np.ndarray) -> np.ndarray:
+    """Scale raw features using scaler_v1.onnx when available."""
+    feat = features.astype(np.float32, copy=False)
+    if scaler_session is None:
+        return feat
+    input_name = scaler_session.get_inputs()[0].name
+    scaled = scaler_session.run(None, {input_name: feat})[0]
+    return np.asarray(scaled, dtype=np.float32)
+
+
 def ab_route(service_id: str, split_percent: int = AB_SPLIT_PERCENT) -> str:
     """Deterministic A/B routing using CRC32 (invariant across restarts)."""
     bucket = zlib.crc32(service_id.encode("utf-8")) % 100
@@ -108,7 +130,8 @@ def compute_anomaly_score(
 
     if len(outputs) >= 2:
         decision = float(np.asarray(outputs[1]).flatten()[0])
-        return float(np.clip(1.0 / (1.0 + math.exp(decision * 10.0)), 0.0, 1.0))
+        exponent = max(-50.0, min(50.0, decision * 10.0))
+        return float(np.clip(1.0 / (1.0 + math.exp(exponent)), 0.0, 1.0))
 
     if np.issubdtype(primary.dtype, np.integer):
         label = int(primary.flatten()[0])
@@ -121,17 +144,20 @@ def run_inference(
     session,
     features: np.ndarray,
     seq_buffer: deque[np.ndarray],
+    scaler_session=None,
+    mse_scale: float = LSTM_MSE_SCALE,
 ) -> tuple[float, float] | None:
-    """Run ONNX inference. Returns (score, latency_ms) or None if sequence is warming up."""
+    """Run optional ONNX scaler + model inference. Returns (score, latency_ms) or None."""
+    t0 = time.perf_counter()
+    scaled_features = apply_scaler(scaler_session, features)
     input_meta = session.get_inputs()[0]
-    model_input = prepare_model_input(len(input_meta.shape), features, seq_buffer)
+    model_input = prepare_model_input(len(input_meta.shape), scaled_features, seq_buffer)
     if model_input is None:
         return None
 
-    t0 = time.perf_counter()
     outputs = session.run(None, {input_meta.name: model_input})
     latency_ms = (time.perf_counter() - t0) * 1000
-    score = compute_anomaly_score(model_input, outputs)
+    score = compute_anomaly_score(model_input, outputs, mse_scale=mse_scale)
     return score, latency_ms
 
 
@@ -152,6 +178,9 @@ async def run() -> None:
     feature_engineer = FeatureEngineer(window_seconds=60)
     seq_buffers: dict[str, deque[np.ndarray]] = {}
 
+    metadata = load_model_metadata(MODEL_DIR)
+    mse_scale = float(metadata.get("lstm_mse_scale", LSTM_MSE_SCALE))
+    scaler_session = load_onnx_session(MODEL_DIR / "scaler_v1.onnx")
     model_a = load_onnx_session(MODEL_DIR / "isolation_forest_v1.onnx")
     model_b = load_onnx_session(MODEL_DIR / "lstm_v1.onnx")
 
@@ -211,7 +240,13 @@ async def run() -> None:
             if session is None:
                 continue
 
-            inference = run_inference(session, features, seq_buf)
+            inference = run_inference(
+                session,
+                features,
+                seq_buf,
+                scaler_session=scaler_session,
+                mse_scale=mse_scale,
+            )
             if inference is None:
                 continue
             score, latency_ms = inference
