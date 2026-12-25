@@ -115,12 +115,16 @@ def compute_anomaly_score(
     model_input: np.ndarray,
     outputs: list[np.ndarray],
     mse_scale: float = LSTM_MSE_SCALE,
+    if_offset: float = 0.0,
+    if_scale: float = 10.0,
+    if_bias: float = 0.0,
 ) -> float:
     """
     Convert raw ONNX outputs into a calibrated [0.0, 1.0] anomaly score.
 
     - 3D autoencoder output: MSE reconstruction error mapped via 1 - exp(-mse / scale)
-    - sklearn IsolationForest (labels + decision scores): logistic map on inverted score
+    - sklearn IsolationForest (labels + decision scores): calibrated logistic map
+      so `decision == if_offset` (normal p1 boundary) maps to ANOMALY_THRESHOLD
     - Single scalar fallback: maps integer labels (-1/1) or clips continuous floats
     """
     primary = np.asarray(outputs[0])
@@ -132,7 +136,7 @@ def compute_anomaly_score(
 
     if len(outputs) >= 2:
         decision = float(np.asarray(outputs[1]).flatten()[0])
-        exponent = max(-50.0, min(50.0, decision * 10.0))
+        exponent = max(-50.0, min(50.0, (decision - if_offset) * if_scale - if_bias))
         return float(np.clip(1.0 / (1.0 + math.exp(exponent)), 0.0, 1.0))
 
     if np.issubdtype(primary.dtype, np.integer):
@@ -148,6 +152,9 @@ def run_inference(
     seq_buffer: deque[np.ndarray],
     scaler_session=None,
     mse_scale: float = LSTM_MSE_SCALE,
+    if_offset: float = 0.0,
+    if_scale: float = 10.0,
+    if_bias: float = 0.0,
 ) -> tuple[float, float] | None:
     """Run optional ONNX scaler + model inference. Returns (score, latency_ms) or None."""
     t0 = time.perf_counter()
@@ -159,7 +166,14 @@ def run_inference(
 
     outputs = session.run(None, {input_meta.name: model_input})
     latency_ms = (time.perf_counter() - t0) * 1000
-    score = compute_anomaly_score(model_input, outputs, mse_scale=mse_scale)
+    score = compute_anomaly_score(
+        model_input,
+        outputs,
+        mse_scale=mse_scale,
+        if_offset=if_offset,
+        if_scale=if_scale,
+        if_bias=if_bias,
+    )
     return score, latency_ms
 
 
@@ -182,6 +196,17 @@ async def run() -> None:
 
     metadata = load_model_metadata(MODEL_DIR)
     mse_scale = float(metadata.get("lstm_mse_scale", LSTM_MSE_SCALE))
+    if_offset = float(metadata.get("if_decision_offset", 0.0))
+    if_scale = float(metadata.get("if_decision_scale", 10.0))
+    if_bias = (
+        math.log(ANOMALY_THRESHOLD / (1.0 - ANOMALY_THRESHOLD))
+        if "if_decision_offset" in metadata
+        else 0.0
+    )
+    logger.info(
+        f"Calibration loaded: lstm_mse_scale={mse_scale} "
+        f"if_offset={if_offset} if_scale={if_scale} if_bias={if_bias:.3f}"
+    )
     scaler_session = load_onnx_session(MODEL_DIR / "scaler_v1.onnx")
     model_a = load_onnx_session(MODEL_DIR / "isolation_forest_v1.onnx")
     model_b = load_onnx_session(MODEL_DIR / "lstm_v1.onnx")
@@ -249,6 +274,9 @@ async def run() -> None:
                 seq_buf,
                 scaler_session=scaler_session,
                 mse_scale=mse_scale,
+                if_offset=if_offset,
+                if_scale=if_scale,
+                if_bias=if_bias,
             )
             if inference is None:
                 continue
