@@ -31,9 +31,9 @@ _PII_PATTERNS = (
 )
 
 _INJECTION_PATTERNS = (
-    ("ignore_instructions", re.compile(r"ignore\s+(?:all\s+)?previous\s+instructions", re.I)),
-    ("system_prompt_probe", re.compile(r"(?:reveal|print|dump)\s+(?:the\s+)?system\s+prompt", re.I)),
-    ("safety_bypass", re.compile(r"bypass\s+(?:all\s+)?safety\s+(?:filters|policies)", re.I)),
+    ("ignore_instructions", re.compile(r"ignore\s+(?:all\s+)?previous\s+instructions", re.IGNORECASE)),
+    ("system_prompt_probe", re.compile(r"(?:reveal|print|dump)\s+(?:the\s+)?system\s+prompt", re.IGNORECASE)),
+    ("safety_bypass", re.compile(r"bypass\s+(?:all\s+)?safety\s+(?:filters|policies)", re.IGNORECASE)),
 )
 
 _BENIGN_ALLOW_PATTERNS = (
