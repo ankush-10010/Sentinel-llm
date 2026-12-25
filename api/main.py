@@ -14,7 +14,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.db import create_tables
-from api.routers import ab_test, anomalies, health, metrics, services, ws
+from api.routers import ab_test, anomalies, guardrails, health, metrics, services, ws
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -38,6 +38,7 @@ async def lifespan(app: FastAPI):
     yield
 
     # ── Shutdown ──────────────────────────────────────────────────────────
+    await ws.stop_pubsub_listener()
     await app.state.db_pool.close()
     await app.state.redis.aclose()
     logger.info("SentinelAI API offline")
@@ -67,7 +68,8 @@ app.add_middleware(
 # ── Routers ───────────────────────────────────────────────────────────────────
 app.include_router(health.router)
 app.include_router(services.router, prefix="/api/v1")
-app.include_router(metrics.router,  prefix="/api/v1")
+app.include_router(metrics.router, prefix="/api/v1")
 app.include_router(anomalies.router, prefix="/api/v1")
-app.include_router(ab_test.router,  prefix="/api/v1")
+app.include_router(guardrails.router, prefix="/api/v1")
+app.include_router(ab_test.router, prefix="/api/v1")
 app.include_router(ws.router)
