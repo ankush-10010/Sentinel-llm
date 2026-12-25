@@ -17,7 +17,8 @@ import os
 from datetime import UTC, datetime
 
 import asyncpg
-from confluent_kafka import Consumer, KafkaError
+import redis.asyncio as aioredis
+from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,32 +30,71 @@ KAFKA_BROKER = os.getenv("KAFKA_BROKER", "localhost:9092")
 DATABASE_URL = os.getenv(
     "DATABASE_URL", "postgresql://sentinel:sentinel@localhost:5432/sentinelai"
 )
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 CPU_THRESHOLD = float(os.getenv("CPU_THRESHOLD", "85"))
 MEMORY_THRESHOLD = float(os.getenv("MEMORY_THRESHOLD", "90"))
+ANOMALY_EVENTS_TOPIC = "anomaly-events"
+REDIS_ANOMALY_CHANNEL = "sentinel:anomalies"
 
 
 async def get_pool() -> asyncpg.Pool:
     return await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=3)
 
 
-async def save_alert(pool: asyncpg.Pool, metric: dict, reason: str, score: float) -> None:
+async def save_alert(
+    pool: asyncpg.Pool,
+    metric: dict,
+    reason: str,
+    score: float,
+    redis: aioredis.Redis | None = None,
+    producer: Producer | None = None,
+) -> dict:
+    ts = datetime.fromtimestamp(metric["timestamp"], tz=UTC)
+    details = {"reason": reason, "value": metric.get(reason.split(">")[0].strip())}
     async with pool.acquire() as conn:
-        await conn.execute(
+        event_id = await conn.fetchval(
             """
             INSERT INTO anomaly_events
                 (service_id, timestamp, event_type, anomaly_score, model_version, details)
             VALUES ($1, $2, 'metric', $3, 'threshold_v1', $4)
+            RETURNING id
             """,
             metric["service_id"],
-            datetime.fromtimestamp(metric["timestamp"], tz=UTC),
+            ts,
             score,
-            json.dumps({"reason": reason, "value": metric.get(reason.split(">")[0].strip())}),
+            json.dumps(details),
         )
+
+    payload = {
+        "id": event_id,
+        "service_id": metric["service_id"],
+        "timestamp": ts.isoformat(),
+        "event_type": "metric",
+        "anomaly_score": round(float(score), 4),
+        "model_version": "threshold_v1",
+        "details": details,
+    }
+    if producer is not None:
+        try:
+            producer.produce(
+                topic=ANOMALY_EVENTS_TOPIC,
+                key=str(metric["service_id"]),
+                value=json.dumps(payload),
+            )
+            producer.poll(0)
+        except (KafkaException, BufferError) as exc:
+            logger.warning(f"Failed producing threshold alert to Kafka: {exc}")
+    if redis is not None:
+        await redis.publish(REDIS_ANOMALY_CHANNEL, json.dumps(payload))
+
     logger.warning(f"ALERT [{metric['service_id']}] {reason} → score={score:.2f}")
+    return payload
 
 
 async def run() -> None:
     pool = await get_pool()
+    redis = aioredis.from_url(REDIS_URL, decode_responses=True)
+    producer = Producer({"bootstrap.servers": KAFKA_BROKER, "acks": "1"})
 
     consumer = Consumer(
         {
@@ -89,17 +129,23 @@ async def run() -> None:
 
             if cpu > CPU_THRESHOLD:
                 score = min(1.0, (cpu - CPU_THRESHOLD) / (100 - CPU_THRESHOLD))
-                await save_alert(pool, metric, f"cpu_percent > {CPU_THRESHOLD}", score)
+                await save_alert(
+                    pool, metric, f"cpu_percent > {CPU_THRESHOLD}", score, redis, producer
+                )
 
             if mem > MEMORY_THRESHOLD:
                 score = min(1.0, (mem - MEMORY_THRESHOLD) / (100 - MEMORY_THRESHOLD))
-                await save_alert(pool, metric, f"memory_percent > {MEMORY_THRESHOLD}", score)
+                await save_alert(
+                    pool, metric, f"memory_percent > {MEMORY_THRESHOLD}", score, redis, producer
+                )
 
     except asyncio.CancelledError:
         logger.info("Threshold alerter shutting down …")
     finally:
+        producer.flush(2.0)
         consumer.close()
         await pool.close()
+        await redis.aclose()
 
 
 if __name__ == "__main__":

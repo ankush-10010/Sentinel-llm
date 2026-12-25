@@ -21,7 +21,7 @@ from pathlib import Path
 import asyncpg
 import numpy as np
 import redis.asyncio as aioredis
-from confluent_kafka import Consumer, KafkaError
+from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 try:
     from pipeline.feature_engineering import FeatureEngineer
@@ -46,6 +46,8 @@ ANOMALY_THRESHOLD = 0.65
 LSTM_SEQ_LEN = 10
 LSTM_MSE_SCALE = float(os.getenv("LSTM_MSE_SCALE", "1.0"))
 MAX_SEQUENCE_BUFFERS = 5000
+ANOMALY_EVENTS_TOPIC = "anomaly-events"
+REDIS_ANOMALY_CHANNEL = "sentinel:anomalies"
 
 
 def load_onnx_session(model_path: Path):
@@ -199,6 +201,7 @@ async def run() -> None:
             "enable.auto.commit": True,
         }
     )
+    producer = Producer({"bootstrap.servers": KAFKA_BROKER, "acks": "1"})
     consumer.subscribe(["raw-metrics"])
     logger.info("ML inference consumer started")
 
@@ -254,25 +257,27 @@ async def run() -> None:
             await redis.setex(cache_key, 5, str(score))
 
             is_anomaly = score >= ANOMALY_THRESHOLD
+            ts = datetime.fromtimestamp(metric["timestamp"], tz=UTC)
+            details = {
+                "cpu_z_score": fv.cpu_z_score,
+                "memory_trend_slope": fv.memory_trend_slope,
+                "memory_delta_mb": fv.memory_delta_mb,
+            }
+            event_id = None
             async with pool.acquire() as conn:
                 if is_anomaly:
-                    await conn.execute(
+                    event_id = await conn.fetchval(
                         """
                         INSERT INTO anomaly_events
                             (service_id, timestamp, event_type, anomaly_score, model_version, details)
                         VALUES ($1, $2, 'metric', $3, $4, $5)
+                        RETURNING id
                         """,
                         service_id,
-                        datetime.fromtimestamp(metric["timestamp"], tz=UTC),
+                        ts,
                         score,
                         model_version,
-                        json.dumps(
-                            {
-                                "cpu_z_score": fv.cpu_z_score,
-                                "memory_trend_slope": fv.memory_trend_slope,
-                                "memory_delta_mb": fv.memory_delta_mb,
-                            }
-                        ),
+                        json.dumps(details),
                     )
 
                 # Log A/B result for every scored event (both normal and anomalous)
@@ -290,6 +295,25 @@ async def run() -> None:
                 )
 
             if is_anomaly:
+                alert_payload = {
+                    "id": event_id,
+                    "service_id": service_id,
+                    "timestamp": ts.isoformat(),
+                    "event_type": "metric",
+                    "anomaly_score": round(float(score), 4),
+                    "model_version": model_version,
+                    "details": details,
+                }
+                try:
+                    producer.produce(
+                        topic=ANOMALY_EVENTS_TOPIC,
+                        key=str(service_id),
+                        value=json.dumps(alert_payload),
+                    )
+                    producer.poll(0)
+                except (KafkaException, BufferError) as exc:
+                    logger.warning(f"Failed producing anomaly-events to Kafka: {exc}")
+                await redis.publish(REDIS_ANOMALY_CHANNEL, json.dumps(alert_payload))
                 logger.warning(
                     f"ANOMALY [{service_id}] score={score:.3f} "
                     f"model={model_version} latency={latency_ms:.1f}ms"
@@ -298,6 +322,7 @@ async def run() -> None:
     except asyncio.CancelledError:
         logger.info("ML inference consumer shutting down …")
     finally:
+        producer.flush(2.0)
         consumer.close()
         await pool.close()
         await redis.aclose()
