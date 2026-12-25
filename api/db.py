@@ -124,6 +124,27 @@ async def create_tables(pool: asyncpg.Pool) -> None:
             CREATE INDEX IF NOT EXISTS idx_incidents_svc_status_ts
                 ON incidents (service_id, status, last_seen DESC);
 
+            CREATE TABLE IF NOT EXISTS healing_actions (
+                id            BIGSERIAL    PRIMARY KEY,
+                incident_id   BIGINT,
+                service_id    VARCHAR(64)  NOT NULL,
+                tenant_id     VARCHAR(64),
+                incident_kind VARCHAR(64)  NOT NULL,
+                severity      VARCHAR(8)   NOT NULL,
+                action        VARCHAR(64)  NOT NULL,
+                mode          VARCHAR(16)  NOT NULL,
+                status        VARCHAR(32)  NOT NULL,
+                executed      BOOLEAN      NOT NULL DEFAULT FALSE,
+                control_key   VARCHAR(128) NOT NULL,
+                reason        TEXT         NOT NULL,
+                parameters    JSONB,
+                created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+                updated_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_healing_svc_ts
+                ON healing_actions (service_id, created_at DESC);
+
             CREATE TABLE IF NOT EXISTS model_ab_results (
                 id                    BIGSERIAL   PRIMARY KEY,
                 service_id            VARCHAR(64) NOT NULL,
