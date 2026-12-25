@@ -12,14 +12,15 @@
 
 ### Verified Implemented (`[x]`)
 - [x] **Local Docker Compose Infrastructure (`docker-compose.yml`)**: Kafka in **KRaft mode** (`confluentinc/cp-kafka:7.5.0`, 168h retention, ZooKeeper removed), Kafdrop (`:9000`), PostgreSQL 16 (`:5432`), Redis 7 (`:6379`), `mock-service` (`replicas: 5`), 3 pipeline consumers (`archiver-consumer`, `threshold-alerter`, `ml-inference-consumer`), `api` (`:8000`), and `frontend` (`:3000` on Node 22).
-- [x] **Mock Service & Kafka Telemetry Emitters (`services/mock-service/`)**:
-  - `main.py`: FastAPI lifespan starting `MetricsEmitter` and `LogEmitter`; endpoints `GET /health`, `POST /route` (VRP simulation), and `POST /inject-anomaly` (`cpu_spike`, `memory_leak`, `latency_spike`, `error_flood`).
+- [x] **LLM & AI-Agent Gateway Simulator (`services/mock-service/`)**:
+  - `main.py`: FastAPI lifespan starting `MetricsEmitter`, `LogEmitter`, and `LLMEmitter`; endpoints `GET /health`, `POST /v1/chat/completions`, `POST /v1/agent/run`, and `POST /inject-anomaly` (`prompt_injection`, `pii_leak`, `toxicity`, `agent_loop`, `ttft_spike`, `context_overflow`, plus infra spikes).
+  - `llm_emitter.py`: emits event-driven & background LLM/agent telemetry (`ttft_ms`, `tpot_ms`, `tokens_in/out`, `cost_usd`, `loop_depth`, `trace_id`) to Kafka topic `llm-telemetry`.
   - `metrics_emitter.py`: emits `psutil` process/host metrics every `1.0s` to Kafka topic `raw-metrics`.
-  - `log_emitter.py`: emits synthetic `NORMAL_LOGS` / `ANOMALY_LOGS` with ground-truth `true_label` every `2.0s` to Kafka topic `raw-logs`.
+  - `log_emitter.py`: emits normal & labeled anomaly LLM/agent logs (`prompt_injection`, `pii_leak`, `toxicity`, `agent_loop_error`, `provider_timeout`) to Kafka topic `raw-logs`.
 - [x] **Feature Engineering Module (`pipeline/feature_engineering.py`)**: `FeatureVector` (11 features) and bounded O(1) `FeatureEngineer` (`window_seconds=60`, `max_services=5000`, `ttl_seconds=900`) using circular buffers + incremental mean/std/z-score/delta/OLS slope with LRU+TTL eviction; covered by 10 unit/parity/eviction tests in `pipeline/tests/test_feature_engineering.py`.
 - [x] **Rule-Based Threshold Alerter (`pipeline/consumers/threshold_alerter.py`)**: consumes `raw-metrics` and inserts `threshold_v1` alerts (`CPU > 85%`, `MEM > 90%`) into `anomaly_events`.
 - [x] **Archiver & ML Inference Consumers (`pipeline/consumers/`)**:
-  - `archiver_consumer.py`: routes `raw-metrics` → `metrics_history` and `raw-logs` → `logs_history` (`BATCH_SIZE=50`), upserts `services`, ensures tables exist on startup, and polls Kafka via `asyncio.to_thread`.
+  - `archiver_consumer.py`: routes `raw-metrics` → `metrics_history`, `raw-logs` → `logs_history`, and `llm-telemetry` → `llm_telemetry` (`BATCH_SIZE=50`), upserts `services`, ensures tables exist on startup, and polls Kafka via `asyncio.to_thread`.
   - `ml_inference_consumer.py`: loads ONNX sessions from `ml/onnx/` with graceful fallback when absent, deduplicates per-service scores in Redis (`last_score:{service_id}`, TTL 5s), uses deterministic `zlib.crc32` A/B routing, maintains bounded 10-step LSTM sequence buffers, computes calibrated MSE / IsolationForest scores, logs every scored event to `model_ab_results`, and polls via `asyncio.to_thread`.
 - [x] **FastAPI Backend & Idempotent Schema (`api/`)**:
   - `main.py` & `db.py`: `asyncpg` pool + `redis.asyncio` lifespan, CORS middleware, auto-generated `/docs` & `/redoc`, and idempotent `create_tables()` for `services`, `metrics_history`, `anomaly_events`, and `model_ab_results`.
@@ -36,7 +37,7 @@
 - [x] **ML Inference Consumer Core Fixes (Month 1)**: replaced 10× `np.repeat` LSTM hack with 10-step sliding sequence buffer, fixed ONNX score extraction (LSTM sequence MSE & IsolationForest decision score), switched to deterministic `zlib.crc32`, fixed `model_ab_results` logging indentation, and moved Kafka polls to `asyncio.to_thread` across all 3 consumers.
 - [x] **Archiver Consumer Log/Metric Separation (Month 1)**: separated `raw-logs` into `logs_history` table (`api/db.py` + `archiver_consumer.py`).
 - [x] **Kafka KRaft Migration (Month 1)**: removed `zookeeper` from `docker-compose.yml` and configured `cp-kafka:7.5.0` in KRaft mode.
-- [ ] **Option B+E LLM / AI-Agent Simulator**: replace VRP `/route` (`RouteRequest`, OR-Tools/ALNS) in `services/mock-service/` and `load-tests/k6_spike_test.js` with LLM/agent gateway simulation (TTFT, TPOT, token counts, tool-call depth, prompt-injection, PII, toxicity, and runaway agent-loop anomalies).
+- [x] **Option B+E LLM / AI-Agent Simulator & Trace Generator (Month 4)**: replaced VRP `/route` in `services/mock-service/` and `load-tests/k6_spike_test.js` with `/v1/chat/completions` & `/v1/agent/run`, added `llm-telemetry` topic & PostgreSQL `llm_telemetry` archiving, and built `ml/generators/agent_trace_gen.py` (Azure LLM Trace calibration + labeled multi-step agent traces).
 - [ ] **DistilBERT Guardrail & Log Classifier Consumer**: add a dedicated consumer on `raw-logs` / `llm-telemetry` running quantized DistilBERT ONNX for prompt-injection, PII, toxicity, and LLM/agent error classification.
 - [ ] **Time-Window Metric + Log Incident Correlator**: correlate metric/latency spikes with log/guardrail anomalies over `[t - 30s, t + 30s]` per service/trace into an `incidents` table.
 - [ ] **Closed-Loop Self-Healing Engine**: automated remediation playbooks (rate-limiting, model fallback, agent loop breaker, cache quarantine) with cooldowns, blast-radius circuit breakers, shadow mode, and rollback verification.
