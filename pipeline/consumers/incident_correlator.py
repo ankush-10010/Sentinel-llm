@@ -22,6 +22,25 @@ import asyncpg
 import redis.asyncio as aioredis
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
+try:
+    from pipeline.observability import (
+        EVENTS_PROCESSED,
+        INCIDENT_TTD_SECONDS,
+        INCIDENTS_TOTAL,
+        extract_trace_id_from_kafka_headers,
+        kafka_headers_for_trace,
+        start_metrics_server,
+    )
+except ImportError:
+    from observability import (
+        EVENTS_PROCESSED,
+        INCIDENT_TTD_SECONDS,
+        INCIDENTS_TOTAL,
+        extract_trace_id_from_kafka_headers,
+        kafka_headers_for_trace,
+        start_metrics_server,
+    )
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] correlator: %(message)s",
@@ -429,10 +448,18 @@ async def emit_incident(
                 topic=INCIDENTS_TOPIC,
                 key=str(candidate["service_id"]),
                 value=json.dumps(payload),
+                headers=kafka_headers_for_trace(candidate.get("trace_id")),
             )
             producer.poll(0)
         except (KafkaException, BufferError) as exc:
             logger.warning(f"Failed producing correlated-incidents to Kafka: {exc}")
+
+    if action == "create":
+        INCIDENTS_TOTAL.labels(
+            severity=candidate["severity"], incident_kind=candidate["incident_kind"]
+        ).inc()
+        ttd = max(0.0, time.time() - float(candidate["first_seen"]))
+        INCIDENT_TTD_SECONDS.observe(ttd)
 
     if redis is not None:
         await redis.publish(REDIS_INCIDENTS_CHANNEL, json.dumps(payload))
@@ -462,6 +489,7 @@ async def handle_event(
 
 
 async def run() -> None:
+    start_metrics_server(default_port=9104)
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=5)
     await ensure_tables(pool)
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
@@ -496,6 +524,12 @@ async def run() -> None:
                 event = json.loads(msg.value().decode("utf-8"))
             except json.JSONDecodeError:
                 continue
+
+            if not event.get("trace_id"):
+                hdr_tid = extract_trace_id_from_kafka_headers(msg.headers())
+                if hdr_tid:
+                    event["trace_id"] = hdr_tid
+            EVENTS_PROCESSED.labels(consumer="incident_correlator", topic=msg.topic()).inc()
 
             await handle_event(
                 msg.topic(),

@@ -13,6 +13,11 @@ from datetime import UTC, datetime
 import asyncpg
 from confluent_kafka import Consumer, KafkaError
 
+try:
+    from pipeline.observability import EVENTS_PROCESSED, start_metrics_server
+except ImportError:
+    from observability import EVENTS_PROCESSED, start_metrics_server
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] archiver: %(message)s",
@@ -213,6 +218,7 @@ async def flush_to_postgres(
 
 
 async def run() -> None:
+    start_metrics_server(default_port=9100)
     pool = await get_pool()
     await ensure_tables(pool)
 
@@ -251,6 +257,7 @@ async def run() -> None:
 
             try:
                 record = json.loads(msg.value().decode("utf-8"))
+                EVENTS_PROCESSED.labels(consumer="archiver", topic=msg.topic()).inc()
                 route_record(msg.topic(), record, metric_batch, log_batch, llm_batch)
             except json.JSONDecodeError as exc:
                 logger.warning(f"Malformed message skipped: {exc}")

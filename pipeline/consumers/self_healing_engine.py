@@ -26,6 +26,23 @@ import asyncpg
 import redis.asyncio as aioredis
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
+try:
+    from pipeline.observability import (
+        EVENTS_PROCESSED,
+        HEALING_ACTIONS_TOTAL,
+        extract_trace_id_from_kafka_headers,
+        kafka_headers_for_trace,
+        start_metrics_server,
+    )
+except ImportError:
+    from observability import (
+        EVENTS_PROCESSED,
+        HEALING_ACTIONS_TOTAL,
+        extract_trace_id_from_kafka_headers,
+        kafka_headers_for_trace,
+        start_metrics_server,
+    )
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] self-healing: %(message)s",
@@ -277,10 +294,13 @@ async def _record_and_broadcast(
                 topic=HEALING_ACTIONS_TOPIC,
                 key=payload["service_id"],
                 value=json.dumps(payload),
+                headers=kafka_headers_for_trace(incident.get("trace_id")),
             )
             producer.poll(0)
         except (KafkaException, BufferError) as exc:
             logger.warning(f"Failed producing healing-actions to Kafka: {exc}")
+
+    HEALING_ACTIONS_TOTAL.labels(action=playbook.action, mode=mode, status=status).inc()
 
     if redis is not None:
         await redis.publish(REDIS_HEALING_CHANNEL, json.dumps(payload))
@@ -402,6 +422,7 @@ async def handle_incident(
 
 
 async def run() -> None:
+    start_metrics_server(default_port=9105)
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=5)
     await ensure_tables(pool)
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
@@ -436,6 +457,12 @@ async def run() -> None:
                 incident = json.loads(msg.value().decode("utf-8"))
             except json.JSONDecodeError:
                 continue
+
+            if not incident.get("trace_id"):
+                hdr_tid = extract_trace_id_from_kafka_headers(msg.headers())
+                if hdr_tid:
+                    incident["trace_id"] = hdr_tid
+            EVENTS_PROCESSED.labels(consumer="self_healing", topic=msg.topic()).inc()
 
             # Only remediate newly created incidents or escalated updates
             if incident.get("action") == "update" and incident.get("severity") != "P1":

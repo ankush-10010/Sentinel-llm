@@ -29,8 +29,24 @@ from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 try:
     from pipeline.guardrail_prefilter import ID_TO_LABEL, prefilter_log
+    from pipeline.observability import (
+        EVENTS_PROCESSED,
+        GUARDRAIL_FLAGS,
+        ONNX_INFERENCE_SECONDS,
+        extract_trace_id_from_kafka_headers,
+        kafka_headers_for_trace,
+        start_metrics_server,
+    )
 except ImportError:
     from guardrail_prefilter import ID_TO_LABEL, prefilter_log
+    from observability import (
+        EVENTS_PROCESSED,
+        GUARDRAIL_FLAGS,
+        ONNX_INFERENCE_SECONDS,
+        extract_trace_id_from_kafka_headers,
+        kafka_headers_for_trace,
+        start_metrics_server,
+    )
 
 logging.basicConfig(
     level=logging.INFO,
@@ -299,10 +315,13 @@ async def emit_guardrail_alert(
                 topic=GUARDRAIL_EVENTS_TOPIC,
                 key=str(alert["service_id"]),
                 value=json.dumps(payload),
+                headers=kafka_headers_for_trace(alert.get("trace_id")),
             )
             producer.poll(0)
         except (KafkaException, BufferError) as exc:
             logger.warning(f"Failed producing guardrail-events to Kafka: {exc}")
+
+    GUARDRAIL_FLAGS.labels(label=alert["label"], stage=alert["stage"]).inc()
 
     if redis is not None:
         await redis.publish(REDIS_GUARDRAIL_CHANNEL, json.dumps(payload))
@@ -355,7 +374,11 @@ async def process_batch(
 
     if escalate_items and session is not None and tokenizer is not None:
         texts = [text for _, text in escalate_items]
+        t0 = time.perf_counter()
         preds = await asyncio.to_thread(infer_guardrail_batch, session, tokenizer, texts)
+        ONNX_INFERENCE_SECONDS.labels(model_version="distilbert_guardrail_int8").observe(
+            (time.perf_counter() - t0) / max(len(texts), 1)
+        )
         for (record, text), (label, confidence) in zip(escalate_items, preds, strict=True):
             if label != "normal" and confidence >= threshold:
                 alerts.append(
@@ -380,6 +403,7 @@ async def process_batch(
 
 
 async def run() -> None:
+    start_metrics_server(default_port=9103)
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=5)
     await ensure_tables(pool)
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
@@ -410,6 +434,13 @@ async def run() -> None:
                 else:
                     try:
                         record = json.loads(msg.value().decode("utf-8"))
+                        if not record.get("trace_id"):
+                            hdr_tid = extract_trace_id_from_kafka_headers(msg.headers())
+                            if hdr_tid:
+                                record["trace_id"] = hdr_tid
+                        EVENTS_PROCESSED.labels(
+                            consumer="distilbert_guardrail", topic=msg.topic()
+                        ).inc()
                         batch.append((msg.topic(), record))
                     except json.JSONDecodeError:
                         pass

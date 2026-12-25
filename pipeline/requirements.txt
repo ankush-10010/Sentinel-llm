@@ -6,3 +6,4 @@ numpy==1.26.4
 scikit-learn==1.5.1
 onnxruntime==1.19.2
 tokenizers==0.20.3
+prometheus-client==0.21.0

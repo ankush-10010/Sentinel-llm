@@ -4,10 +4,12 @@ Covers normal completions alongside prompt_injection, pii_leak, toxicity,
 agent_loop_error, and provider_timeout events for DistilBERT training & serving.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import random
+import secrets
 import time
 
 from confluent_kafka import KafkaException, Producer
@@ -119,10 +121,22 @@ class LogEmitter:
             "trace_id": trace_id,
             "tenant_id": tenant_id,
         }
+        headers = (
+            [
+                (
+                    "traceparent",
+                    f"00-{hashlib.sha256(trace_id.encode('utf-8')).hexdigest()[:32]}-{secrets.token_hex(8)}-01".encode(),
+                ),
+                ("x-trace-id", trace_id.encode("utf-8")),
+            ]
+            if trace_id
+            else None
+        )
         self.producer.produce(
             topic=TOPIC,
             key=self.service_id,
             value=json.dumps(event),
+            headers=headers,
         )
         self.producer.poll(0)
         return event

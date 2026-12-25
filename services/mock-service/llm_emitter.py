@@ -3,10 +3,12 @@ LLMEmitter — publishes event-driven & background LLM/AI-agent telemetry
 to Kafka `llm-telemetry` topic.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import random
+import secrets
 import time
 import uuid
 
@@ -92,10 +94,18 @@ class LLMEmitter:
             "status": status,
             "true_label": true_label,
         }
+        headers = [
+            (
+                "traceparent",
+                f"00-{hashlib.sha256(trace_id.encode('utf-8')).hexdigest()[:32]}-{secrets.token_hex(8)}-01".encode(),
+            ),
+            ("x-trace-id", trace_id.encode("utf-8")),
+        ]
         self.producer.produce(
             topic=TOPIC,
             key=self.service_id,
             value=json.dumps(event),
+            headers=headers,
         )
         self.producer.poll(0)
         return event

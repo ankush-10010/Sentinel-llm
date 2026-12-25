@@ -25,8 +25,18 @@ from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 try:
     from pipeline.feature_engineering import FeatureEngineer
+    from pipeline.observability import (
+        EVENTS_PROCESSED,
+        ONNX_INFERENCE_SECONDS,
+        start_metrics_server,
+    )
 except ImportError:
     from feature_engineering import FeatureEngineer
+    from observability import (
+        EVENTS_PROCESSED,
+        ONNX_INFERENCE_SECONDS,
+        start_metrics_server,
+    )
 
 logging.basicConfig(
     level=logging.INFO,
@@ -189,6 +199,7 @@ def _get_seq_buffer(
 
 
 async def run() -> None:
+    start_metrics_server(default_port=9102)
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=5)
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
     feature_engineer = FeatureEngineer(window_seconds=60)
@@ -276,6 +287,8 @@ async def run() -> None:
             if inference is None:
                 continue
             score, latency_ms = inference
+            EVENTS_PROCESSED.labels(consumer="ml_inference", topic="raw-metrics").inc()
+            ONNX_INFERENCE_SECONDS.labels(model_version=model_version).observe(latency_ms / 1000.0)
 
             await redis.setex(f"last_score:{service_id}", 5, str(score))
 

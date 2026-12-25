@@ -20,6 +20,11 @@ import asyncpg
 import redis.asyncio as aioredis
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
+try:
+    from pipeline.observability import EVENTS_PROCESSED, start_metrics_server
+except ImportError:
+    from observability import EVENTS_PROCESSED, start_metrics_server
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] alerter: %(message)s",
@@ -92,6 +97,7 @@ async def save_alert(
 
 
 async def run() -> None:
+    start_metrics_server(default_port=9101)
     pool = await get_pool()
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
     producer = Producer({"bootstrap.servers": KAFKA_BROKER, "acks": "1"})
@@ -123,6 +129,8 @@ async def run() -> None:
                 metric = json.loads(msg.value().decode("utf-8"))
             except json.JSONDecodeError:
                 continue
+
+            EVENTS_PROCESSED.labels(consumer="threshold_alerter", topic="raw-metrics").inc()
 
             cpu = metric.get("cpu_percent", 0)
             mem = metric.get("memory_percent", 0)
