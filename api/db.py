@@ -35,11 +35,39 @@ async def create_tables(pool: asyncpg.Pool) -> None:
                 timestamp   TIMESTAMPTZ  NOT NULL,
                 level       VARCHAR(16),
                 log_line    TEXT         NOT NULL,
-                true_label  VARCHAR(32)
+                true_label  VARCHAR(32),
+                trace_id    VARCHAR(64),
+                tenant_id   VARCHAR(64)
             );
+
+            ALTER TABLE logs_history ADD COLUMN IF NOT EXISTS trace_id VARCHAR(64);
+            ALTER TABLE logs_history ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(64);
 
             CREATE INDEX IF NOT EXISTS idx_logs_svc_ts
                 ON logs_history (service_id, timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS llm_telemetry (
+                id                BIGSERIAL    PRIMARY KEY,
+                service_id        VARCHAR(64)  NOT NULL,
+                tenant_id         VARCHAR(64)  NOT NULL,
+                trace_id          VARCHAR(64)  NOT NULL,
+                timestamp         TIMESTAMPTZ  NOT NULL,
+                model_name        VARCHAR(64)  NOT NULL,
+                endpoint          VARCHAR(64)  NOT NULL,
+                ttft_ms           FLOAT        NOT NULL,
+                tpot_ms           FLOAT        NOT NULL,
+                tokens_in         INTEGER      NOT NULL,
+                tokens_out        INTEGER      NOT NULL,
+                context_fill_pct  FLOAT        NOT NULL,
+                cost_usd          FLOAT        NOT NULL,
+                tool_calls        INTEGER      DEFAULT 0,
+                loop_depth        INTEGER      DEFAULT 0,
+                status            VARCHAR(32)  NOT NULL,
+                true_label        VARCHAR(32)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_llm_svc_ts
+                ON llm_telemetry (service_id, timestamp DESC);
 
             CREATE TABLE IF NOT EXISTS anomaly_events (
                 id              BIGSERIAL    PRIMARY KEY,

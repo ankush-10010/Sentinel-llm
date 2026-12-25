@@ -31,28 +31,50 @@ def _make_mock_pool():
 
 
 class TestArchiverRouting:
-    def test_routes_metrics_and_logs_to_separate_batches(self):
-        metrics, logs = [], []
-        route_record("raw-metrics", {"service_id": "svc-1", "cpu_percent": 12.0}, metrics, logs)
-        route_record("raw-logs", {"service_id": "svc-1", "log_line": "GET /health 200"}, metrics, logs)
+    def test_routes_metrics_logs_and_llm_telemetry_to_separate_batches(self):
+        metrics, logs, llm_rows = [], [], []
+        route_record(
+            "raw-metrics",
+            {"service_id": "svc-1", "cpu_percent": 12.0},
+            metrics,
+            logs,
+            llm_rows,
+        )
+        route_record(
+            "raw-logs",
+            {"service_id": "svc-1", "log_line": "GET /health 200"},
+            metrics,
+            logs,
+            llm_rows,
+        )
+        route_record(
+            "llm-telemetry",
+            {"service_id": "svc-1", "ttft_ms": 140.0, "tokens_in": 200},
+            metrics,
+            logs,
+            llm_rows,
+        )
 
         assert len(metrics) == 1
         assert len(logs) == 1
+        assert len(llm_rows) == 1
         assert metrics[0]["cpu_percent"] == 12.0
         assert logs[0]["log_line"] == "GET /health 200"
+        assert llm_rows[0]["ttft_ms"] == 140.0
 
     def test_routes_log_shape_even_without_topic_match(self):
-        metrics, logs = [], []
-        route_record("unknown", {"service_id": "svc-1", "log_line": "ERR"}, metrics, logs)
+        metrics, logs, llm_rows = [], [], []
+        route_record("unknown", {"service_id": "svc-1", "log_line": "ERR"}, metrics, logs, llm_rows)
         assert len(metrics) == 0
         assert len(logs) == 1
+        assert len(llm_rows) == 0
 
     def test_ensure_tables_and_flush_to_postgres(self):
         pool, conn = _make_mock_pool()
 
         async def _run():
             await ensure_tables(pool)
-            await flush_to_postgres(pool, [], [])
+            await flush_to_postgres(pool, [], [], [])
             assert conn.executemany.await_count == 0
 
             metrics = [{"service_id": "svc-1", "timestamp": 1_700_000_000.0, "cpu_percent": 20.0}]
@@ -63,11 +85,33 @@ class TestArchiverRouting:
                     "level": "ERROR",
                     "log_line": "DB timeout",
                     "true_label": "anomaly",
+                    "trace_id": "tr-1",
+                    "tenant_id": "tenant-acme",
                 }
             ]
-            await flush_to_postgres(pool, metrics, logs)
+            llm_rows = [
+                {
+                    "service_id": "svc-1",
+                    "tenant_id": "tenant-acme",
+                    "trace_id": "tr-1",
+                    "timestamp": 1_700_000_001.5,
+                    "model_name": "gpt-4o-mini",
+                    "endpoint": "/v1/agent/run",
+                    "ttft_ms": 420.0,
+                    "tpot_ms": 22.0,
+                    "tokens_in": 1200,
+                    "tokens_out": 300,
+                    "context_fill_pct": 1.17,
+                    "cost_usd": 0.00036,
+                    "tool_calls": 4,
+                    "loop_depth": 4,
+                    "status": "ok",
+                    "true_label": "normal",
+                }
+            ]
+            await flush_to_postgres(pool, metrics, logs, llm_rows)
             assert conn.execute.await_count == 1
-            assert conn.executemany.await_count == 3
+            assert conn.executemany.await_count == 4
 
         asyncio.run(_run())
 
