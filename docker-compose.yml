@@ -273,8 +273,22 @@ services:
     depends_on:
       - prometheus
 
+  # ── Optional ClickHouse Scale Profile ────────────────────────────────────
+  # Start with: docker compose --profile scale up -d
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    container_name: sentinel-clickhouse
+    profiles: ["scale"]
+    ports:
+      - "8123:8123"
+      - "9009:9000"
+    volumes:
+      - ./infra/clickhouse/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+      - clickhouse_data:/var/lib/clickhouse
+
 volumes:
   postgres_data:
+  clickhouse_data:
 
 networks:
   default:

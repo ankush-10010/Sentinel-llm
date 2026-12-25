@@ -11,12 +11,14 @@ import os
 from datetime import UTC, datetime
 
 import asyncpg
-from confluent_kafka import Consumer, KafkaError
+from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 try:
     from pipeline.observability import EVENTS_PROCESSED, start_metrics_server
+    from pipeline.sinks.clickhouse_sink import ClickHouseSink
 except ImportError:
     from observability import EVENTS_PROCESSED, start_metrics_server
+    from sinks.clickhouse_sink import ClickHouseSink
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,6 +31,32 @@ DATABASE_URL = os.getenv(
     "DATABASE_URL", "postgresql://sentinel:sentinel@localhost:5432/sentinelai"
 )
 BATCH_SIZE = int(os.getenv("ARCHIVER_BATCH_SIZE", "50"))
+CLICKHOUSE_URL = os.getenv("CLICKHOUSE_URL", "")
+CLICKHOUSE_DB = os.getenv("CLICKHOUSE_DB", "sentinelai")
+DLQ_TOPIC = "dead-letter-queue"
+
+
+def emit_to_dlq(
+    producer: Producer | None,
+    *,
+    source_topic: str,
+    raw_value: bytes,
+    error: str,
+) -> None:
+    """Route malformed/poison Kafka records to `dead-letter-queue` without crashing."""
+    if producer is None:
+        return
+    envelope = {
+        "source_topic": source_topic,
+        "error": error,
+        "raw_payload": raw_value.decode("utf-8", errors="replace")[:2048],
+        "timestamp": datetime.now(tz=UTC).isoformat(),
+    }
+    try:
+        producer.produce(topic=DLQ_TOPIC, key=source_topic, value=json.dumps(envelope))
+        producer.poll(0)
+    except (KafkaException, BufferError) as exc:
+        logger.warning(f"Failed emitting malformed record to DLQ: {exc}")
 
 
 async def get_pool() -> asyncpg.Pool:
@@ -221,6 +249,9 @@ async def run() -> None:
     start_metrics_server(default_port=9100)
     pool = await get_pool()
     await ensure_tables(pool)
+    ch_sink = ClickHouseSink(CLICKHOUSE_URL, database=CLICKHOUSE_DB)
+    if ch_sink.enabled:
+        logger.info(f"ClickHouse dual-write sink enabled → {CLICKHOUSE_URL} ({CLICKHOUSE_DB})")
 
     consumer = Consumer(
         {
@@ -231,6 +262,7 @@ async def run() -> None:
             "session.timeout.ms": 30_000,
         }
     )
+    producer = Producer({"bootstrap.servers": KAFKA_BROKER, "acks": "1"})
     consumer.subscribe(["raw-metrics", "raw-logs", "llm-telemetry"])
     logger.info("Archiver consumer started — waiting for events …")
 
@@ -245,6 +277,7 @@ async def run() -> None:
             if msg is None:
                 if metric_batch or log_batch or llm_batch:
                     await flush_to_postgres(pool, metric_batch, log_batch, llm_batch)
+                    await ch_sink.write_batches(metric_batch, log_batch, llm_batch)
                     metric_batch.clear()
                     log_batch.clear()
                     llm_batch.clear()
@@ -260,11 +293,13 @@ async def run() -> None:
                 EVENTS_PROCESSED.labels(consumer="archiver", topic=msg.topic()).inc()
                 route_record(msg.topic(), record, metric_batch, log_batch, llm_batch)
             except json.JSONDecodeError as exc:
-                logger.warning(f"Malformed message skipped: {exc}")
+                logger.warning(f"Malformed message routed to DLQ: {exc}")
+                emit_to_dlq(producer, source_topic=msg.topic(), raw_value=msg.value(), error=str(exc))
                 continue
 
             if len(metric_batch) + len(log_batch) + len(llm_batch) >= BATCH_SIZE:
                 await flush_to_postgres(pool, metric_batch, log_batch, llm_batch)
+                await ch_sink.write_batches(metric_batch, log_batch, llm_batch)
                 metric_batch.clear()
                 log_batch.clear()
                 llm_batch.clear()
@@ -274,6 +309,8 @@ async def run() -> None:
     finally:
         if metric_batch or log_batch or llm_batch:
             await flush_to_postgres(pool, metric_batch, log_batch, llm_batch)
+            await ch_sink.write_batches(metric_batch, log_batch, llm_batch)
+        producer.flush(2.0)
         consumer.close()
         await pool.close()
 
