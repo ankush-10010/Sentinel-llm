@@ -16,7 +16,7 @@
   - `main.py`: FastAPI lifespan starting `MetricsEmitter` and `LogEmitter`; endpoints `GET /health`, `POST /route` (VRP simulation), and `POST /inject-anomaly` (`cpu_spike`, `memory_leak`, `latency_spike`, `error_flood`).
   - `metrics_emitter.py`: emits `psutil` process/host metrics every `1.0s` to Kafka topic `raw-metrics`.
   - `log_emitter.py`: emits synthetic `NORMAL_LOGS` / `ANOMALY_LOGS` with ground-truth `true_label` every `2.0s` to Kafka topic `raw-logs`.
-- [x] **Feature Engineering Module (`pipeline/feature_engineering.py`)**: `FeatureVector` (11 features) and `FeatureEngineer` (`window_seconds=60`) computing rolling means, stds, z-scores, deltas, and linear memory trend slope; covered by 6 unit tests in `pipeline/tests/test_feature_engineering.py` (all 6 pass).
+- [x] **Feature Engineering Module (`pipeline/feature_engineering.py`)**: `FeatureVector` (11 features) and bounded O(1) `FeatureEngineer` (`window_seconds=60`, `max_services=5000`, `ttl_seconds=900`) using circular buffers + incremental mean/std/z-score/delta/OLS slope with LRU+TTL eviction; covered by 10 unit/parity/eviction tests in `pipeline/tests/test_feature_engineering.py`.
 - [x] **Rule-Based Threshold Alerter (`pipeline/consumers/threshold_alerter.py`)**: consumes `raw-metrics` and inserts `threshold_v1` alerts (`CPU > 85%`, `MEM > 90%`) into `anomaly_events`.
 - [x] **Archiver & ML Inference Consumers (`pipeline/consumers/`)**:
   - `archiver_consumer.py`: routes `raw-metrics` → `metrics_history` and `raw-logs` → `logs_history` (`BATCH_SIZE=50`), upserts `services`, ensures tables exist on startup, and polls Kafka via `asyncio.to_thread`.
@@ -26,12 +26,13 @@
   - Routers: `health.py` (`GET /health`), `services.py` (`GET /api/v1/services/`, `/{service_id}`), `metrics.py` (`GET /api/v1/metrics/`, `/{service_id}`), `anomalies.py` (`GET /api/v1/anomalies/`, `POST /{anomaly_id}/acknowledge`), `ab_test.py` (`GET /api/v1/ab-test/results`, `/timeline`), and `ws.py` (`WS /ws/live-feed`).
 - [x] **Minimal Live Alert Feed UI (`frontend/src/App.jsx`, `frontend/src/index.css`)**: React 19 + Vite 8 single-page feed rendering WebSocket events with Copy JSON and Download JSON actions.
 - [x] **Colab Notebooks (`ml/notebooks/01_eda.ipynb` – `05_onnx_export.ipynb`)**: draft notebooks for EDA, Isolation Forest + Optuna, PyTorch `LSTMAutoencoder`, DistilBERT fine-tuning on `BGL_2k.log`, and ONNX export.
-- [x] **CI Workflow & Starter Load Test**: `.github/workflows/ci.yml` (pipeline unit tests, Postgres+Redis API integration job, `ruff` lint) and `load-tests/k6_spike_test.js`.
+- [x] **CI Workflow & Starter Load Test**: `.github/workflows/ci.yml` (pipeline unit tests, Postgres+Redis API integration job with `--cov-fail-under=80`, `ruff` lint) and `load-tests/k6_spike_test.js`.
 - [x] **Repo Dead-Code & Stale-Asset Cleanup**: 10 unused Vite template assets/screenshots/brainstorm drafts deleted (`frontend/src/App.css`, `frontend/src/assets/*`, `frontend/public/icons.svg`, `frontend/README.md`, `ml/notebooks/*.jpeg`, `md_files/project_roadmap.md`, `md_files/domain_compute_constraints.md`) and unused imports/env vars cleaned across 6 active files.
 
 ### Remaining Work (`[ ]`)
 - [ ] **Trained & Exported ONNX Artifacts (`ml/onnx/`)**: `ml/onnx/` does not exist in repo (ignored in `.gitignore`); `scaler_v1.onnx`, `isolation_forest_v1.onnx`, `lstm_v1.onnx`, and `distilbert_guardrail_int8.onnx` must be trained, parity-tested, and tracked via DagsHub/MLflow or local artifact store.
-- [ ] **Unified Training–Serving Feature Pipeline & Scaler Parity**: align notebook features (`hour`, `dayofweek`, `roll_mean_5/12/24`, etc.) with `FeatureVector`, export `StandardScaler` params/ONNX, and replace `FeatureEngineer`'s unbounded `Dict[str, pd.DataFrame]` with O(1) bounded ring buffers + TTL/LRU eviction.
+- [x] **Bounded O(1) Feature State & Eviction (Month 2)**: replaced `FeatureEngineer`'s unbounded `Dict[str, pd.DataFrame]` with O(1) ring buffers + LRU/TTL eviction (`max_services=5000, ttl_seconds=900`). *(Remaining in Month 3: align notebook features with `FeatureVector` and export `StandardScaler` / `scaler_v1.onnx`.)*
+- [ ] **Unified Training–Serving Feature Pipeline & Scaler Parity**: align notebook features (`hour`, `dayofweek`, `roll_mean_5/12/24`, etc.) with `FeatureVector` and export `StandardScaler` params/`scaler_v1.onnx`.
 - [x] **ML Inference Consumer Core Fixes (Month 1)**: replaced 10× `np.repeat` LSTM hack with 10-step sliding sequence buffer, fixed ONNX score extraction (LSTM sequence MSE & IsolationForest decision score), switched to deterministic `zlib.crc32`, fixed `model_ab_results` logging indentation, and moved Kafka polls to `asyncio.to_thread` across all 3 consumers.
 - [x] **Archiver Consumer Log/Metric Separation (Month 1)**: separated `raw-logs` into `logs_history` table (`api/db.py` + `archiver_consumer.py`).
 - [x] **Kafka KRaft Migration (Month 1)**: removed `zookeeper` from `docker-compose.yml` and configured `cp-kafka:7.5.0` in KRaft mode.
@@ -44,7 +45,7 @@
 - [ ] **Polyglot Storage Migration**: TimescaleDB hypertables (intermediate) → ClickHouse columnar telemetry/logs + PostgreSQL control plane (scale path).
 - [ ] **Multi-Page React Console**: `/dashboard`, `/services`, `/anomalies`, `/guardrails`, `/incidents`, `/healing`, `/ab-test`, `/logs` with Recharts, WS auto-reconnect, REST hydration, and Acknowledge/Shadow-Mode controls.
 - [ ] **OpenTelemetry + Prometheus + Grafana + K8s**: distributed trace propagation, `/metrics` exporters, Grafana dashboards, and `infra/k8s/` manifests + HPA.
-- [ ] **80%+ `pytest` Coverage, ONNX Parity, k6 Suite & Detection Benchmarks**: expand `api/tests/` and `pipeline/tests/` to ≥80%, run parity/k6/PR-AUC/Recall@1%FPR/TTD proof benchmarks, and replace unverified `README.md` numbers with measured values.
+- [ ] **ONNX Parity, k6 Suite & Detection Benchmarks**: run parity/k6/PR-AUC/Recall@1%FPR/TTD proof benchmarks and replace unverified `README.md` numbers with measured values. *(API `pytest` coverage gate raised to `--cov-fail-under=80` in Month 2.)*
 
 ---
 
