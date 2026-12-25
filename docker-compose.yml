@@ -45,6 +45,7 @@ services:
   postgres:
     image: timescale/timescaledb:latest-pg16
     container_name: sentinel-postgres
+    command: ["postgres", "-c", "shared_preload_libraries=timescaledb"]
     ports:
       - "5432:5432"
     environment:
@@ -269,7 +270,7 @@ services:
     volumes:
       - ./infra/monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
       - ./infra/monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
-      - ./infra/monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards/json:ro
+      - ./infra/monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
     depends_on:
       - prometheus
 

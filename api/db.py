@@ -1,6 +1,106 @@
 """Database utilities — PostgreSQL schema creation and dependency injection."""
+import logging
+
 import asyncpg
 from fastapi import Request
+
+logger = logging.getLogger(__name__)
+
+_HYPERTABLE_DDL = (
+    (
+        "metrics_history",
+        "ALTER TABLE metrics_history DROP CONSTRAINT IF EXISTS metrics_history_pkey",
+        "ALTER TABLE metrics_history ADD PRIMARY KEY (id, timestamp)",
+        (
+            "SELECT create_hypertable("
+            "'metrics_history', 'timestamp', migrate_data => TRUE, if_not_exists => TRUE"
+            ")"
+        ),
+    ),
+    (
+        "llm_telemetry",
+        "ALTER TABLE llm_telemetry DROP CONSTRAINT IF EXISTS llm_telemetry_pkey",
+        "ALTER TABLE llm_telemetry ADD PRIMARY KEY (id, timestamp)",
+        (
+            "SELECT create_hypertable("
+            "'llm_telemetry', 'timestamp', migrate_data => TRUE, if_not_exists => TRUE"
+            ")"
+        ),
+    ),
+)
+
+
+async def _enable_timescaledb(pool: asyncpg.Pool) -> None:
+    """Best-effort TimescaleDB hypertable, compression, and retention setup.
+
+    Runs on a separate connection and isolates each step so a TimescaleDB
+    issue (missing extension, lock contention, or dropped backend connection)
+    never prevents the API from starting on plain PostgreSQL.
+    """
+    try:
+        async with pool.acquire() as conn:
+            preload = await conn.fetchval("SHOW shared_preload_libraries")
+            if not isinstance(preload, str) or "timescaledb" not in preload:
+                if isinstance(preload, str):
+                    logger.info(
+                        "shared_preload_libraries=%r lacks 'timescaledb'; using plain PostgreSQL.",
+                        preload,
+                    )
+                return
+
+            available = await conn.fetchval(
+                "SELECT 1 FROM pg_available_extensions WHERE name = 'timescaledb'"
+            )
+            if not available:
+                logger.info("TimescaleDB extension not installed; using plain PostgreSQL.")
+                return
+
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS timescaledb")
+
+            for table_name, drop_pk_sql, add_pk_sql, create_ht_sql in _HYPERTABLE_DDL:
+                is_ht = await conn.fetchval(
+                    "SELECT 1 FROM timescaledb_information.hypertables "
+                    "WHERE hypertable_name = $1",
+                    table_name,
+                )
+                if not is_ht:
+                    async with conn.transaction():
+                        await conn.execute("SET LOCAL lock_timeout = '5s'")
+                        await conn.execute(drop_pk_sql)
+                        await conn.execute(add_pk_sql)
+                        await conn.execute(create_ht_sql)
+
+            compression_enabled = await conn.fetchval(
+                "SELECT compression_enabled FROM timescaledb_information.hypertables "
+                "WHERE hypertable_name = 'metrics_history'"
+            )
+            if compression_enabled is False:
+                await conn.execute(
+                    "ALTER TABLE metrics_history SET ("
+                    "timescaledb.compress, "
+                    "timescaledb.compress_segmentby = 'service_id'"
+                    ")"
+                )
+
+            await conn.execute(
+                "SELECT add_compression_policy("
+                "'metrics_history', INTERVAL '1 day', if_not_exists => TRUE"
+                ")"
+            )
+            await conn.execute(
+                "SELECT add_retention_policy("
+                "'metrics_history', INTERVAL '7 days', if_not_exists => TRUE"
+                ")"
+            )
+            await conn.execute(
+                "SELECT add_retention_policy("
+                "'llm_telemetry', INTERVAL '7 days', if_not_exists => TRUE"
+                ")"
+            )
+    except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError) as exc:
+        logger.warning(
+            "TimescaleDB setup skipped; continuing on plain PostgreSQL: %s", exc
+        )
 
 
 async def create_tables(pool: asyncpg.Pool) -> None:
@@ -145,52 +245,6 @@ async def create_tables(pool: asyncpg.Pool) -> None:
             CREATE INDEX IF NOT EXISTS idx_healing_svc_ts
                 ON healing_actions (service_id, created_at DESC);
 
-            DO $$
-            BEGIN
-                CREATE EXTENSION IF NOT EXISTS timescaledb;
-
-                IF NOT EXISTS (
-                    SELECT 1 FROM timescaledb_information.hypertables
-                    WHERE hypertable_name = 'metrics_history'
-                ) THEN
-                    ALTER TABLE metrics_history DROP CONSTRAINT IF EXISTS metrics_history_pkey;
-                    ALTER TABLE metrics_history ADD PRIMARY KEY (id, timestamp);
-                    PERFORM create_hypertable(
-                        'metrics_history', 'timestamp',
-                        migrate_data => TRUE, if_not_exists => TRUE
-                    );
-                END IF;
-
-                IF NOT EXISTS (
-                    SELECT 1 FROM timescaledb_information.hypertables
-                    WHERE hypertable_name = 'llm_telemetry'
-                ) THEN
-                    ALTER TABLE llm_telemetry DROP CONSTRAINT IF EXISTS llm_telemetry_pkey;
-                    ALTER TABLE llm_telemetry ADD PRIMARY KEY (id, timestamp);
-                    PERFORM create_hypertable(
-                        'llm_telemetry', 'timestamp',
-                        migrate_data => TRUE, if_not_exists => TRUE
-                    );
-                END IF;
-
-                ALTER TABLE metrics_history SET (
-                    timescaledb.compress,
-                    timescaledb.compress_segmentby = 'service_id'
-                );
-                PERFORM add_compression_policy(
-                    'metrics_history', INTERVAL '1 day', if_not_exists => TRUE
-                );
-                PERFORM add_retention_policy(
-                    'metrics_history', INTERVAL '7 days', if_not_exists => TRUE
-                );
-                PERFORM add_retention_policy(
-                    'llm_telemetry', INTERVAL '7 days', if_not_exists => TRUE
-                );
-            EXCEPTION
-                WHEN undefined_file OR feature_not_supported OR undefined_table THEN
-                    RAISE NOTICE 'TimescaleDB extension unavailable; continuing on plain PostgreSQL.';
-            END $$;
-
             CREATE TABLE IF NOT EXISTS model_ab_results (
                 id                    BIGSERIAL   PRIMARY KEY,
                 service_id            VARCHAR(64) NOT NULL,
@@ -201,6 +255,8 @@ async def create_tables(pool: asyncpg.Pool) -> None:
                 timestamp             TIMESTAMPTZ DEFAULT NOW()
             );
         """)
+
+    await _enable_timescaledb(pool)
 
 
 async def get_db(request: Request) -> asyncpg.Connection:

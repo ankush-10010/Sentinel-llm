@@ -4,10 +4,11 @@ import json
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import asyncpg
 import pytest
 from fastapi import WebSocketDisconnect
 
-from api.db import create_tables, get_db
+from api.db import _enable_timescaledb, create_tables, get_db
 from api.main import app, lifespan
 from api.routers.ws import (
     CLIENT_QUEUE_MAXSIZE,
@@ -44,6 +45,44 @@ async def test_create_tables_and_get_db():
     assert yielded is conn
     with pytest.raises(StopAsyncIteration):
         await anext(gen)
+
+
+@pytest.mark.asyncio
+async def test_enable_timescaledb_paths_and_connection_drop_fallback():
+    # Plain PostgreSQL (no timescaledb in shared_preload_libraries) skips cleanly
+    conn_plain = AsyncMock()
+    conn_plain.fetchval = AsyncMock(return_value="")
+    await _enable_timescaledb(_make_mock_pool(conn_plain))
+    conn_plain.execute.assert_not_awaited()
+
+    # TimescaleDB available: enables extension, hypertables, compression, retention
+    conn_ts = AsyncMock()
+    conn_ts.fetchval = AsyncMock(side_effect=["timescaledb", 1, None, None, False])
+    tx_ctx = MagicMock()
+    tx_ctx.__aenter__ = AsyncMock(return_value=None)
+    tx_ctx.__aexit__ = AsyncMock(return_value=False)
+    conn_ts.transaction = MagicMock(return_value=tx_ctx)
+    await _enable_timescaledb(_make_mock_pool(conn_ts))
+    assert any(
+        "CREATE EXTENSION IF NOT EXISTS timescaledb" in call.args[0]
+        for call in conn_ts.execute.await_args_list
+    )
+    assert any(
+        "create_hypertable('metrics_history'" in call.args[0]
+        for call in conn_ts.execute.await_args_list
+    )
+    assert any(
+        "timescaledb.compress" in call.args[0]
+        for call in conn_ts.execute.await_args_list
+    )
+
+    # Dropped backend connection logs warning and does not crash API startup
+    conn_drop = AsyncMock()
+    conn_drop.fetchval = AsyncMock(side_effect=["timescaledb", 1])
+    conn_drop.execute = AsyncMock(
+        side_effect=asyncpg.ConnectionDoesNotExistError("connection closed")
+    )
+    await _enable_timescaledb(_make_mock_pool(conn_drop))
 
 
 @pytest.mark.asyncio
