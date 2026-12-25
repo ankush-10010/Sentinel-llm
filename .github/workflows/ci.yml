@@ -79,7 +79,7 @@ jobs:
           pytest api/tests/ -v \
             --cov=api \
             --cov-report=term-missing \
-            --cov-fail-under=70
+            --cov-fail-under=80
 
   # ── Linting ───────────────────────────────────────────────────────────────
   lint:

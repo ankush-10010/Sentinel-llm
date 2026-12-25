@@ -1,14 +1,33 @@
-"""Unit tests for Month 1 consumer fixes (routing, CRC32 A/B split, sequence buffer, ONNX scoring)."""
+"""Unit tests for Month 1 & Month 2 consumer helpers (routing, DB flush, ONNX scoring)."""
+import asyncio
 from collections import deque
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 
-from pipeline.consumers.archiver_consumer import route_record
+from pipeline.consumers.archiver_consumer import (
+    ensure_tables,
+    flush_to_postgres,
+    route_record,
+)
 from pipeline.consumers.ml_inference_consumer import (
+    _get_seq_buffer,
     ab_route,
     compute_anomaly_score,
     prepare_model_input,
+    run_inference,
 )
+from pipeline.consumers.threshold_alerter import save_alert
+
+
+def _make_mock_pool():
+    conn = AsyncMock()
+    acquire_ctx = MagicMock()
+    acquire_ctx.__aenter__ = AsyncMock(return_value=conn)
+    acquire_ctx.__aexit__ = AsyncMock(return_value=False)
+    pool = MagicMock()
+    pool.acquire.return_value = acquire_ctx
+    return pool, conn
 
 
 class TestArchiverRouting:
@@ -27,6 +46,38 @@ class TestArchiverRouting:
         route_record("unknown", {"service_id": "svc-1", "log_line": "ERR"}, metrics, logs)
         assert len(metrics) == 0
         assert len(logs) == 1
+
+    def test_ensure_tables_and_flush_to_postgres(self):
+        pool, conn = _make_mock_pool()
+
+        async def _run():
+            await ensure_tables(pool)
+            await flush_to_postgres(pool, [], [])
+            assert conn.executemany.await_count == 0
+
+            metrics = [{"service_id": "svc-1", "timestamp": 1_700_000_000.0, "cpu_percent": 20.0}]
+            logs = [
+                {
+                    "service_id": "svc-1",
+                    "timestamp": 1_700_000_001.0,
+                    "level": "ERROR",
+                    "log_line": "DB timeout",
+                    "true_label": "anomaly",
+                }
+            ]
+            await flush_to_postgres(pool, metrics, logs)
+            assert conn.execute.await_count == 1
+            assert conn.executemany.await_count == 3
+
+        asyncio.run(_run())
+
+
+class TestThresholdAlerter:
+    def test_save_alert_inserts_into_anomaly_events(self):
+        pool, conn = _make_mock_pool()
+        metric = {"service_id": "svc-1", "timestamp": 1_700_000_000.0, "cpu_percent": 95.0}
+        asyncio.run(save_alert(pool, metric, "cpu_percent > 85.0", 0.67))
+        conn.execute.assert_awaited_once()
 
 
 class TestMLInferenceHelpers:
@@ -74,7 +125,28 @@ class TestMLInferenceHelpers:
         assert normal_score < 0.2
         assert anomaly_score > 0.8
 
-    def test_compute_anomaly_score_integer_label_fallback(self):
+    def test_compute_anomaly_score_integer_and_float_fallback(self):
         feat = np.zeros((1, 11), dtype=np.float32)
         assert compute_anomaly_score(feat, [np.array([1], dtype=np.int64)]) == 0.1
         assert compute_anomaly_score(feat, [np.array([-1], dtype=np.int64)]) == 0.9
+        assert abs(compute_anomaly_score(feat, [np.array([[0.77]], dtype=np.float32)]) - 0.77) < 1e-6
+
+    def test_run_inference_and_sequence_buffer_eviction(self):
+        input_meta = MagicMock()
+        input_meta.name = "float_input"
+        input_meta.shape = [None, 11]
+        session = MagicMock()
+        session.get_inputs.return_value = [input_meta]
+        session.run.return_value = [np.array([-1]), np.array([[-0.25]])]
+
+        buf = deque(maxlen=10)
+        result = run_inference(session, np.zeros((1, 11), dtype=np.float32), buf)
+        assert result is not None
+        score, latency_ms = result
+        assert score > 0.8
+        assert latency_ms >= 0.0
+
+        buffers: dict[str, deque[np.ndarray]] = {}
+        for i in range(5005):
+            _get_seq_buffer(buffers, f"svc-{i}")
+        assert len(buffers) == 5000
