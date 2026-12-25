@@ -179,6 +179,25 @@ class TestMLInferenceHelpers:
         assert normal_score < 0.2
         assert anomaly_score > 0.8
 
+        # Calibrated offset/scale/bias maps decision == if_offset exactly to 0.65
+        bias = float(np.log(0.65 / 0.35))
+        boundary = compute_anomaly_score(
+            feat,
+            [np.array([-1]), np.array([[-0.12]])],
+            if_offset=-0.12,
+            if_scale=20.0,
+            if_bias=bias,
+        )
+        assert abs(boundary - 0.65) < 1e-4
+        mild_normal = compute_anomaly_score(
+            feat,
+            [np.array([-1]), np.array([[-0.05]])],
+            if_offset=-0.12,
+            if_scale=20.0,
+            if_bias=bias,
+        )
+        assert mild_normal < 0.4
+
     def test_compute_anomaly_score_integer_and_float_fallback(self):
         feat = np.zeros((1, 11), dtype=np.float32)
         assert compute_anomaly_score(feat, [np.array([1], dtype=np.int64)]) == 0.1
