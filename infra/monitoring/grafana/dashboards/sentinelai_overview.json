@@ -1,0 +1,96 @@
+{
+  "id": null,
+  "uid": "sentinelai-overview",
+  "title": "SentinelAI — LLM Ops, Guardrails & Self-Healing",
+  "tags": ["sentinelai", "aiops", "llm"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Kafka Events Processed / sec",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (consumer) (rate(sentinel_kafka_events_processed_total[1m]))",
+          "legendFormat": "{{consumer}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "ONNX Inference p95 Latency (s)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, model_version) (rate(sentinel_onnx_inference_seconds_bucket[5m])))",
+          "legendFormat": "{{model_version}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Guardrail Flags / min by Class & Stage",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "sum by (label, stage) (rate(sentinel_guardrail_flags_total[5m])) * 60",
+          "legendFormat": "{{label}} ({{stage}})"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Correlated Incidents Created / min",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "expr": "sum by (severity, incident_kind) (rate(sentinel_incidents_total[5m])) * 60",
+          "legendFormat": "{{severity}} {{incident_kind}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Incident Time-To-Detect p95 (s)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(sentinel_incident_ttd_seconds_bucket[5m])))",
+          "legendFormat": "TTD p95"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Self-Healing Actions by Mode & Status",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        {
+          "expr": "sum by (action, mode, status) (increase(sentinel_healing_actions_total[15m]))",
+          "legendFormat": "{{action}} [{{mode}}:{{status}}]"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "FastAPI HTTP Requests / sec",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
+      "targets": [
+        {
+          "expr": "sum by (path, status) (rate(sentinel_http_requests_total[1m]))",
+          "legendFormat": "{{path}} {{status}}"
+        }
+      ]
+    }
+  ]
+}
