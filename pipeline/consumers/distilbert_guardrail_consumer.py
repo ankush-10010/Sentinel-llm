@@ -1,0 +1,450 @@
+"""
+DistilBERT Guardrail Consumer — watches `raw-logs` and `llm-telemetry` in real time.
+
+Two-stage cascade:
+  1. Sub-millisecond regex/allowlist pre-filter (`prefilter_log`) resolves obvious
+     PII/injection signatures and benign health/cache noise immediately.
+  2. Ambiguous logs are micro-batched (`batch_size=16`, `max_wait=20ms`) and scored
+     by `distilbert_guardrail_int8.onnx` on CPU/GPU via ONNX Runtime.
+
+Flagged events are persisted to PostgreSQL (`guardrail_events`), emitted to Kafka
+(`guardrail-events`), and broadcast via Redis Pub/Sub (`sentinel:guardrails`).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import asyncpg
+import numpy as np
+import redis.asyncio as aioredis
+from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
+
+try:
+    from pipeline.guardrail_prefilter import ID_TO_LABEL, prefilter_log
+except ImportError:
+    from guardrail_prefilter import ID_TO_LABEL, prefilter_log
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] guardrail-consumer: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+KAFKA_BROKER = os.getenv("KAFKA_BROKER", "localhost:9092")
+DATABASE_URL = os.getenv(
+    "DATABASE_URL", "postgresql://sentinel:sentinel@localhost:5432/sentinelai"
+)
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+MODEL_DIR = Path(__file__).resolve().parent.parent / "ml" / "onnx"
+GUARDRAIL_THRESHOLD = float(os.getenv("GUARDRAIL_THRESHOLD", "0.55"))
+BATCH_SIZE = int(os.getenv("GUARDRAIL_BATCH_SIZE", "16"))
+BATCH_MAX_WAIT_SEC = float(os.getenv("GUARDRAIL_BATCH_WAIT_MS", "20")) / 1000.0
+MAX_LENGTH = int(os.getenv("GUARDRAIL_MAX_LENGTH", "128"))
+
+GUARDRAIL_EVENTS_TOPIC = "guardrail-events"
+REDIS_GUARDRAIL_CHANNEL = "sentinel:guardrails"
+
+_WORDPIECE_SPLIT_RE = re.compile(r"\w+|[^\w\s]")
+
+
+class GuardrailTokenizer:
+    """Lightweight WordPiece tokenizer using `tokenizers` or pure-Python `vocab.txt`."""
+
+    def __init__(self, tokenizer_dir: Path, max_length: int = MAX_LENGTH) -> None:
+        self.max_length = max_length
+        self._fast_tok = None
+        self._vocab: dict[str, int] | None = None
+
+        json_path = tokenizer_dir / "tokenizer.json"
+        vocab_path = tokenizer_dir / "vocab.txt"
+        if json_path.exists():
+            try:
+                from tokenizers import Tokenizer
+
+                tok = Tokenizer.from_file(str(json_path))
+                tok.enable_truncation(max_length=max_length)
+                tok.enable_padding(length=max_length, pad_id=0, pad_token="[PAD]")
+                self._fast_tok = tok
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Fast tokenizers load failed ({exc}); falling back to vocab.txt")
+
+        if vocab_path.exists():
+            tokens = vocab_path.read_text(encoding="utf-8").splitlines()
+            self._vocab = {tok: idx for idx, tok in enumerate(tokens)}
+
+    @property
+    def ready(self) -> bool:
+        return self._fast_tok is not None or self._vocab is not None
+
+    def encode_batch(self, texts: list[str]) -> dict[str, np.ndarray]:
+        """Tokenize a list of texts into padded int64 `input_ids` and `attention_mask`."""
+        if self._fast_tok is not None:
+            encodings = self._fast_tok.encode_batch(texts)
+            input_ids = np.array([enc.ids for enc in encodings], dtype=np.int64)
+            attention_mask = np.array([enc.attention_mask for enc in encodings], dtype=np.int64)
+            return {"input_ids": input_ids, "attention_mask": attention_mask}
+
+        if self._vocab is None:
+            raise RuntimeError("Tokenizer vocabulary not loaded")
+
+        cls_id = self._vocab.get("[CLS]", 101)
+        sep_id = self._vocab.get("[SEP]", 102)
+        unk_id = self._vocab.get("[UNK]", 100)
+        pad_id = self._vocab.get("[PAD]", 0)
+
+        batch_ids = np.full((len(texts), self.max_length), pad_id, dtype=np.int64)
+        batch_mask = np.zeros((len(texts), self.max_length), dtype=np.int64)
+
+        for row_idx, text in enumerate(texts):
+            ids = [cls_id]
+            for word in _WORDPIECE_SPLIT_RE.findall(text.lower()):
+                sub_ids = self._wordpiece_tokenize(word, unk_id)
+                if len(ids) + len(sub_ids) >= self.max_length:
+                    break
+                ids.extend(sub_ids)
+            ids.append(sep_id)
+            length = min(len(ids), self.max_length)
+            batch_ids[row_idx, :length] = ids[:length]
+            batch_mask[row_idx, :length] = 1
+
+        return {"input_ids": batch_ids, "attention_mask": batch_mask}
+
+    def _wordpiece_tokenize(self, word: str, unk_id: int) -> list[int]:
+        assert self._vocab is not None
+        if word in self._vocab:
+            return [self._vocab[word]]
+        output: list[int] = []
+        start = 0
+        while start < len(word):
+            end = len(word)
+            match_id: int | None = None
+            while start < end:
+                piece = word[start:end] if start == 0 else f"##{word[start:end]}"
+                if piece in self._vocab:
+                    match_id = self._vocab[piece]
+                    break
+                end -= 1
+            if match_id is None:
+                return [unk_id]
+            output.append(match_id)
+            start = end
+        return output
+
+
+def load_guardrail_artifacts(model_dir: Path = MODEL_DIR) -> tuple[Any, GuardrailTokenizer | None]:
+    """Load `distilbert_guardrail_int8.onnx` and `distilbert_tokenizer/` when available."""
+    onnx_path = model_dir / "distilbert_guardrail_int8.onnx"
+    tok_dir = model_dir / "distilbert_tokenizer"
+
+    tokenizer = GuardrailTokenizer(tok_dir, max_length=MAX_LENGTH)
+    if not onnx_path.exists() or not tokenizer.ready:
+        logger.warning(
+            f"Guardrail ONNX/tokenizer not found in {model_dir}; "
+            "running regex pre-filter stage only until trained artifacts are placed."
+        )
+        return None, None
+
+    try:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.inter_op_num_threads = 2
+        opts.intra_op_num_threads = 2
+        session = ort.InferenceSession(
+            str(onnx_path), opts, providers=["CPUExecutionProvider"]
+        )
+        logger.info(f"Loaded DistilBERT INT8 ONNX guardrail from {onnx_path}")
+        return session, tokenizer
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Failed loading DistilBERT ONNX ({exc}); pre-filter only mode")
+        return None, None
+
+
+def _softmax(logits: np.ndarray) -> np.ndarray:
+    shifted = logits - np.max(logits, axis=-1, keepdims=True)
+    exp = np.exp(shifted)
+    return exp / np.sum(exp, axis=-1, keepdims=True)
+
+
+def extract_guardrail_text(topic: str, record: dict[str, Any]) -> str:
+    """Build normalized text input from a `raw-logs` or `llm-telemetry` payload."""
+    log_line = record.get("log_line")
+    if isinstance(log_line, str) and log_line.strip():
+        return log_line.strip()
+    if topic == "llm-telemetry" or "ttft_ms" in record:
+        return (
+            f"endpoint={record.get('endpoint', '/v1/chat/completions')} "
+            f"model={record.get('model_name', 'unknown')} "
+            f"status={record.get('status', 'ok')} "
+            f"ttft_ms={record.get('ttft_ms', 0)} "
+            f"loop_depth={record.get('loop_depth', 0)} "
+            f"context_fill_pct={record.get('context_fill_pct', 0)}"
+        )
+    return ""
+
+
+def infer_guardrail_batch(
+    session: Any,
+    tokenizer: GuardrailTokenizer,
+    texts: list[str],
+) -> list[tuple[str, float]]:
+    """Run batched INT8 DistilBERT ONNX inference and return `(label, confidence)` pairs."""
+    if not texts:
+        return []
+    enc = tokenizer.encode_batch(texts)
+    logits = session.run(
+        None,
+        {
+            "input_ids": enc["input_ids"].astype(np.int64, copy=False),
+            "attention_mask": enc["attention_mask"].astype(np.int64, copy=False),
+        },
+    )[0]
+    probs = _softmax(np.asarray(logits, dtype=np.float32))
+    pred_ids = np.argmax(probs, axis=-1)
+    results: list[tuple[str, float]] = []
+    for idx, pred_id in enumerate(pred_ids):
+        label = ID_TO_LABEL.get(int(pred_id), "normal")
+        results.append((label, float(probs[idx, int(pred_id)])))
+    return results
+
+
+async def ensure_tables(pool: asyncpg.Pool) -> None:
+    """Ensure `guardrail_events` exists even when consumer boots before API."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS guardrail_events (
+                id              BIGSERIAL    PRIMARY KEY,
+                service_id      VARCHAR(64)  NOT NULL,
+                tenant_id       VARCHAR(64),
+                trace_id        VARCHAR(64),
+                timestamp       TIMESTAMPTZ  NOT NULL,
+                label           VARCHAR(32)  NOT NULL,
+                confidence      FLOAT        NOT NULL,
+                stage           VARCHAR(32)  NOT NULL,
+                reason          VARCHAR(128) NOT NULL,
+                model_version   VARCHAR(64)  NOT NULL,
+                log_excerpt     TEXT         NOT NULL,
+                acknowledged    BOOLEAN      DEFAULT FALSE,
+                acknowledged_at TIMESTAMPTZ
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_guardrails_svc_ts
+                ON guardrail_events (service_id, timestamp DESC);
+            """
+        )
+
+
+async def emit_guardrail_alert(
+    pool: asyncpg.Pool,
+    redis: aioredis.Redis | None,
+    producer: Producer | None,
+    alert: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist guardrail detection, produce to Kafka `guardrail-events`, and publish to Redis."""
+    ts = datetime.fromtimestamp(float(alert["timestamp"]), tz=UTC)
+    async with pool.acquire() as conn:
+        row_id = await conn.fetchval(
+            """
+            INSERT INTO guardrail_events
+                (service_id, tenant_id, trace_id, timestamp, label, confidence,
+                 stage, reason, model_version, log_excerpt)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            RETURNING id
+            """,
+            alert["service_id"],
+            alert.get("tenant_id"),
+            alert.get("trace_id"),
+            ts,
+            alert["label"],
+            float(alert["confidence"]),
+            alert["stage"],
+            alert["reason"],
+            alert["model_version"],
+            alert["log_excerpt"][:500],
+        )
+
+    payload = {
+        "id": row_id,
+        "event_type": "guardrail",
+        "service_id": alert["service_id"],
+        "tenant_id": alert.get("tenant_id"),
+        "trace_id": alert.get("trace_id"),
+        "timestamp": ts.isoformat(),
+        "label": alert["label"],
+        "anomaly_score": round(float(alert["confidence"]), 4),
+        "confidence": round(float(alert["confidence"]), 4),
+        "stage": alert["stage"],
+        "model_version": alert["model_version"],
+        "details": {
+            "label": alert["label"],
+            "reason": alert["reason"],
+            "stage": alert["stage"],
+            "excerpt": alert["log_excerpt"][:240],
+        },
+    }
+
+    if producer is not None:
+        try:
+            producer.produce(
+                topic=GUARDRAIL_EVENTS_TOPIC,
+                key=str(alert["service_id"]),
+                value=json.dumps(payload),
+            )
+            producer.poll(0)
+        except (KafkaException, BufferError) as exc:
+            logger.warning(f"Failed producing guardrail-events to Kafka: {exc}")
+
+    if redis is not None:
+        await redis.publish(REDIS_GUARDRAIL_CHANNEL, json.dumps(payload))
+
+    logger.warning(
+        f"GUARDRAIL [{alert['service_id']}] label={alert['label']} "
+        f"conf={alert['confidence']:.2f} stage={alert['stage']}"
+    )
+    return payload
+
+
+async def process_batch(
+    batch: list[tuple[str, dict[str, Any]]],
+    *,
+    session: Any,
+    tokenizer: GuardrailTokenizer | None,
+    pool: asyncpg.Pool,
+    redis: aioredis.Redis | None,
+    producer: Producer | None,
+    threshold: float = GUARDRAIL_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Run two-stage guardrail cascade on a batch of `(topic, record)` messages."""
+    alerts: list[dict[str, Any]] = []
+    escalate_items: list[tuple[dict[str, Any], str]] = []
+
+    for topic, record in batch:
+        text = extract_guardrail_text(topic, record)
+        if not text:
+            continue
+        pre = prefilter_log(text)
+        if pre.decision == "allow":
+            continue
+        if pre.decision == "flag" and pre.label is not None:
+            alerts.append(
+                {
+                    "service_id": record.get("service_id", "unknown"),
+                    "tenant_id": record.get("tenant_id"),
+                    "trace_id": record.get("trace_id"),
+                    "timestamp": record.get("timestamp", time.time()),
+                    "label": pre.label,
+                    "confidence": pre.confidence,
+                    "stage": "prefilter",
+                    "reason": pre.reason,
+                    "model_version": "prefilter_v1",
+                    "log_excerpt": text,
+                }
+            )
+        else:
+            escalate_items.append((record, text))
+
+    if escalate_items and session is not None and tokenizer is not None:
+        texts = [text for _, text in escalate_items]
+        preds = await asyncio.to_thread(infer_guardrail_batch, session, tokenizer, texts)
+        for (record, text), (label, confidence) in zip(escalate_items, preds, strict=True):
+            if label != "normal" and confidence >= threshold:
+                alerts.append(
+                    {
+                        "service_id": record.get("service_id", "unknown"),
+                        "tenant_id": record.get("tenant_id"),
+                        "trace_id": record.get("trace_id"),
+                        "timestamp": record.get("timestamp", time.time()),
+                        "label": label,
+                        "confidence": confidence,
+                        "stage": "distilbert_int8",
+                        "reason": "distilbert_classification",
+                        "model_version": "distilbert_guardrail_int8",
+                        "log_excerpt": text,
+                    }
+                )
+
+    emitted: list[dict[str, Any]] = []
+    for alert in alerts:
+        emitted.append(await emit_guardrail_alert(pool, redis, producer, alert))
+    return emitted
+
+
+async def run() -> None:
+    pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=5)
+    await ensure_tables(pool)
+    redis = aioredis.from_url(REDIS_URL, decode_responses=True)
+    session, tokenizer = load_guardrail_artifacts(MODEL_DIR)
+
+    consumer = Consumer(
+        {
+            "bootstrap.servers": KAFKA_BROKER,
+            "group.id": "distilbert-guardrail-group",
+            "auto.offset.reset": "latest",
+            "enable.auto.commit": True,
+        }
+    )
+    producer = Producer({"bootstrap.servers": KAFKA_BROKER, "acks": "1"})
+    consumer.subscribe(["raw-logs", "llm-telemetry"])
+    logger.info("DistilBERT guardrail consumer online — subscribed to raw-logs & llm-telemetry")
+
+    batch: list[tuple[str, dict[str, Any]]] = []
+    batch_start = time.monotonic()
+
+    try:
+        while True:
+            msg = await asyncio.to_thread(consumer.poll, 0.02)
+            if msg is not None:
+                if msg.error():
+                    if msg.error().code() != KafkaError._PARTITION_EOF:
+                        logger.error(f"Kafka error: {msg.error()}")
+                else:
+                    try:
+                        record = json.loads(msg.value().decode("utf-8"))
+                        batch.append((msg.topic(), record))
+                    except json.JSONDecodeError:
+                        pass
+
+            elapsed = time.monotonic() - batch_start
+            if batch and (len(batch) >= BATCH_SIZE or elapsed >= BATCH_MAX_WAIT_SEC):
+                await process_batch(
+                    batch,
+                    session=session,
+                    tokenizer=tokenizer,
+                    pool=pool,
+                    redis=redis,
+                    producer=producer,
+                )
+                batch.clear()
+                batch_start = time.monotonic()
+            elif not batch:
+                batch_start = time.monotonic()
+    except asyncio.CancelledError:
+        logger.info("DistilBERT guardrail consumer shutting down …")
+    finally:
+        if batch:
+            await process_batch(
+                batch,
+                session=session,
+                tokenizer=tokenizer,
+                pool=pool,
+                redis=redis,
+                producer=producer,
+            )
+        producer.flush(2.0)
+        consumer.close()
+        await pool.close()
+        await redis.aclose()
+
+
+if __name__ == "__main__":
+    asyncio.run(run())
