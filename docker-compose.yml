@@ -147,6 +147,26 @@ services:
     volumes:
       - ./ml/onnx:/app/ml/onnx
 
+  incident-correlator:
+    build:
+      context: ./pipeline
+      dockerfile: Dockerfile
+    command: python -m consumers.incident_correlator
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:29092
+      DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
+      REDIS_URL: redis://redis:6379
+      CORRELATION_WINDOW_SEC: "30"
+      INCIDENT_DEDUP_TTL_SEC: "60"
+      CORRELATOR_BURST_MIN_EVENTS: "3"
+
   ml-inference-consumer:
     build:
       context: ./pipeline
