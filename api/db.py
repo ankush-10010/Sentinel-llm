@@ -84,6 +84,25 @@ async def create_tables(pool: asyncpg.Pool) -> None:
             CREATE INDEX IF NOT EXISTS idx_anomaly_svc_ts
                 ON anomaly_events (service_id, timestamp DESC);
 
+            CREATE TABLE IF NOT EXISTS guardrail_events (
+                id              BIGSERIAL    PRIMARY KEY,
+                service_id      VARCHAR(64)  NOT NULL,
+                tenant_id       VARCHAR(64),
+                trace_id        VARCHAR(64),
+                timestamp       TIMESTAMPTZ  NOT NULL,
+                label           VARCHAR(32)  NOT NULL,
+                confidence      FLOAT        NOT NULL,
+                stage           VARCHAR(32)  NOT NULL,
+                reason          VARCHAR(128) NOT NULL,
+                model_version   VARCHAR(64)  NOT NULL,
+                log_excerpt     TEXT         NOT NULL,
+                acknowledged    BOOLEAN      DEFAULT FALSE,
+                acknowledged_at TIMESTAMPTZ
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_guardrails_svc_ts
+                ON guardrail_events (service_id, timestamp DESC);
+
             CREATE TABLE IF NOT EXISTS model_ab_results (
                 id                    BIGSERIAL   PRIMARY KEY,
                 service_id            VARCHAR(64) NOT NULL,

@@ -118,11 +118,34 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       KAFKA_BROKER: kafka:29092
       DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
+      REDIS_URL: redis://redis:6379
       CPU_THRESHOLD: "85"
       MEMORY_THRESHOLD: "90"
+
+  distilbert-guardrail-consumer:
+    build:
+      context: ./pipeline
+      dockerfile: Dockerfile
+    command: python -m consumers.distilbert_guardrail_consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:29092
+      DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
+      REDIS_URL: redis://redis:6379
+      GUARDRAIL_THRESHOLD: "0.55"
+    volumes:
+      - ./ml/onnx:/app/ml/onnx
 
   ml-inference-consumer:
     build:
