@@ -35,6 +35,7 @@ NAB_LABELS_URL = (
 )
 NAB_KEY = "realAWSCloudwatch/ec2_cpu_utilization_24ae8d.csv"
 SEQ_LEN = 10
+ANOMALY_THRESHOLD = 0.65
 
 
 def resolve_default_output_dir() -> Path:
@@ -43,7 +44,7 @@ def resolve_default_output_dir() -> Path:
         from google.colab import drive  # type: ignore[import-not-found]
 
         drive.mount("/content/drive")
-        drive_dir = Path("/content/drive/MyDrive/SentinalAI/onnx")
+        drive_dir = Path("/content/drive/MyDrive/SentinalAI_models")
         drive_dir.mkdir(parents=True, exist_ok=True)
         return drive_dir
     except ImportError:
@@ -55,6 +56,11 @@ def resolve_default_output_dir() -> Path:
 def generate_synthetic_telemetry(
     n_points: int = 2400,
     seed: int = 42,
+    *,
+    service_id: str = "train-svc-01",
+    base_cpu: float = 8.0,
+    base_mem_mb: float = 48.0,
+    mem_percent_ratio: float = 0.04,
 ) -> tuple[list[dict[str, Any]], np.ndarray]:
     """Generate realistic multi-metric telemetry with labeled CPU spikes and memory leaks."""
     rng = np.random.default_rng(seed)
@@ -62,16 +68,16 @@ def generate_synthetic_telemetry(
     records: list[dict[str, Any]] = []
     labels = np.zeros(n_points, dtype=np.int64)
 
-    cpu_baseline = 6.0 + 3.0 * np.sin(np.linspace(0, 12 * np.pi, n_points))
-    cpu = np.clip(cpu_baseline + rng.normal(0, 1.5, n_points), 0.5, 99.0)
-    mem_mb = 40.0 + rng.normal(0, 0.3, n_points)
+    cpu_baseline = base_cpu + 3.0 * np.sin(np.linspace(0, 12 * np.pi, n_points))
+    cpu = np.clip(cpu_baseline + rng.normal(0, 1.8, n_points), 0.5, 99.0)
+    mem_mb = np.clip(base_mem_mb + rng.normal(0, 0.8, n_points), 10.0, 8192.0)
 
     # Inject realistic CPU spikes (including 35-95% relative jumps)
     for frac in (0.17, 0.40, 0.62, 0.85):
         start = int(n_points * frac)
         end = min(start + max(3, n_points // 200), n_points)
         if end > start:
-            cpu[start:end] = rng.uniform(42.0, 96.0, size=end - start)
+            cpu[start:end] = rng.uniform(45.0, 96.0, size=end - start)
             labels[start:end] = 1
 
     # Inject gradual memory leak drifts
@@ -79,67 +85,122 @@ def generate_synthetic_telemetry(
         start = int(n_points * frac)
         end = min(start + max(6, n_points // 60), n_points)
         if end > start + 2:
-            ramp = np.linspace(0.0, 85.0, end - start)
+            ramp = np.linspace(0.0, 95.0, end - start)
             mem_mb[start:end] += ramp
             labels[start + 2 : end] = 1
 
     for i in range(n_points):
         records.append(
             {
-                "service_id": "train-svc-01",
+                "service_id": service_id,
                 "timestamp": base_ts + float(i),
                 "cpu_percent": float(cpu[i]),
-                "memory_percent": float(np.clip(mem_mb[i] / 160.0, 0.05, 99.0)),
+                "memory_percent": float(np.clip(mem_mb[i] * mem_percent_ratio, 0.05, 99.0)),
                 "memory_mb": float(mem_mb[i]),
             }
         )
     return records, labels
 
 
+def _split_chronological(
+    records: list[dict[str, Any]],
+    labels: np.ndarray,
+    train_frac: float = 0.7,
+) -> tuple[list[dict[str, Any]], np.ndarray, list[dict[str, Any]], np.ndarray]:
+    split = int(len(records) * train_frac)
+    return records[:split], labels[:split], records[split:], labels[split:]
+
+
+def load_split_telemetry(
+    use_remote: bool = True,
+) -> tuple[list[dict[str, Any]], np.ndarray, list[dict[str, Any]], np.ndarray]:
+    """
+    Build leakage-free, distribution-matched train/val splits across varied
+    simulated service baselines + optional real NAB AWS CloudWatch CPU traces.
+
+    Splits EACH source 70/30 independently so train and val share identical
+    memory/CPU resting distributions (avoiding cross-source scaler explosions).
+    """
+    train_records: list[dict[str, Any]] = []
+    train_labels_parts: list[np.ndarray] = []
+    val_records: list[dict[str, Any]] = []
+    val_labels_parts: list[np.ndarray] = []
+
+    # Multiple service profiles mirroring real Docker/psutil container footprints
+    profiles = (
+        ("train-svc-01", 6.0, 42.0, 0.025, 42),
+        ("train-svc-02", 12.0, 78.0, 0.015, 43),
+        ("train-svc-03", 4.0, 120.0, 0.012, 44),
+        ("train-svc-04", 18.0, 62.0, 0.035, 45),
+    )
+    for svc_id, base_cpu, base_mem, mem_ratio, svc_seed in profiles:
+        recs, lbls = generate_synthetic_telemetry(
+            n_points=1200,
+            seed=svc_seed,
+            service_id=svc_id,
+            base_cpu=base_cpu,
+            base_mem_mb=base_mem,
+            mem_percent_ratio=mem_ratio,
+        )
+        tr_r, tr_y, va_r, va_y = _split_chronological(recs, lbls, train_frac=0.7)
+        train_records.extend(tr_r)
+        train_labels_parts.append(tr_y)
+        val_records.extend(va_r)
+        val_labels_parts.append(va_y)
+
+    if use_remote:
+        try:
+            df = pd.read_csv(NAB_CPU_URL)
+            df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+            with urllib.request.urlopen(NAB_LABELS_URL, timeout=10) as resp:
+                windows = json.loads(resp.read().decode("utf-8")).get(NAB_KEY, [])
+
+            ts_epochs = df["timestamp"].astype("int64").to_numpy() / 1e9
+            nab_labels = np.zeros(len(df), dtype=np.int64)
+            for win_start, win_end in windows:
+                t0 = pd.Timestamp(win_start, tz="UTC").timestamp()
+                t1 = pd.Timestamp(win_end, tz="UTC").timestamp()
+                nab_labels[(ts_epochs >= t0) & (ts_epochs <= t1)] = 1
+
+            vals = df["value"].to_numpy(dtype=np.float64)
+            cpu_scaled = np.clip(
+                (vals / max(float(np.percentile(vals, 99)), 1.0)) * 55.0, 0.5, 99.0
+            )
+            rng = np.random.default_rng(7)
+            mem_mb = np.clip(72.0 + rng.normal(0, 4.0, len(df)), 15.0, 8192.0)
+
+            nab_records = [
+                {
+                    "service_id": "nab-ec2-cpu",
+                    "timestamp": float(ts_epochs[i]),
+                    "cpu_percent": float(cpu_scaled[i]),
+                    "memory_percent": float(np.clip(mem_mb[i] * 0.02, 0.05, 99.0)),
+                    "memory_mb": float(mem_mb[i]),
+                }
+                for i in range(len(df))
+            ]
+            tr_r, tr_y, va_r, va_y = _split_chronological(nab_records, nab_labels, train_frac=0.7)
+            train_records.extend(tr_r)
+            train_labels_parts.append(tr_y)
+            val_records.extend(va_r)
+            val_labels_parts.append(va_y)
+        except (OSError, ValueError) as exc:
+            print(f"NAB download unavailable ({exc}); using synthetic telemetry only.")
+
+    return (
+        train_records,
+        np.concatenate(train_labels_parts),
+        val_records,
+        np.concatenate(val_labels_parts),
+    )
+
+
 def load_nab_telemetry(
     use_remote: bool = True,
 ) -> tuple[list[dict[str, Any]], np.ndarray]:
-    """
-    Load real NAB CloudWatch CPU data + labels when reachable, combined with
-    multi-metric telemetry matching `mock-service` memory & CPU ranges.
-    """
-    syn_records, syn_labels = generate_synthetic_telemetry(n_points=2400, seed=42)
-    if not use_remote:
-        return syn_records, syn_labels
-
-    try:
-        df = pd.read_csv(NAB_CPU_URL)
-        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-        with urllib.request.urlopen(NAB_LABELS_URL, timeout=10) as resp:
-            windows = json.loads(resp.read().decode("utf-8")).get(NAB_KEY, [])
-
-        ts_epochs = df["timestamp"].astype("int64").to_numpy() / 1e9
-        nab_labels = np.zeros(len(df), dtype=np.int64)
-        for win_start, win_end in windows:
-            t0 = pd.Timestamp(win_start, tz="UTC").timestamp()
-            t1 = pd.Timestamp(win_end, tz="UTC").timestamp()
-            nab_labels[(ts_epochs >= t0) & (ts_epochs <= t1)] = 1
-
-        # Scale NAB CPU values into [0, 100] % range and pair with steady baseline memory
-        vals = df["value"].to_numpy(dtype=np.float64)
-        cpu_scaled = np.clip((vals / max(float(np.percentile(vals, 99)), 1.0)) * 55.0, 0.5, 99.0)
-        rng = np.random.default_rng(7)
-        mem_mb = 28.0 + rng.normal(0, 0.25, len(df))
-
-        nab_records = [
-            {
-                "service_id": "nab-ec2-cpu",
-                "timestamp": float(ts_epochs[i]),
-                "cpu_percent": float(cpu_scaled[i]),
-                "memory_percent": float(mem_mb[i] / 160.0),
-                "memory_mb": float(mem_mb[i]),
-            }
-            for i in range(len(df))
-        ]
-        return nab_records + syn_records, np.concatenate([nab_labels, syn_labels])
-    except (OSError, ValueError) as exc:
-        print(f"NAB download unavailable ({exc}); using synthetic telemetry only.")
-        return syn_records, syn_labels
+    """Backward-compatible wrapper returning combined telemetry records and labels."""
+    tr_r, tr_y, va_r, va_y = load_split_telemetry(use_remote=use_remote)
+    return tr_r + va_r, np.concatenate([tr_y, va_y])
 
 
 def build_feature_matrix(
@@ -157,6 +218,35 @@ def create_sequences(data: np.ndarray, seq_len: int = SEQ_LEN) -> np.ndarray:
     if len(data) < seq_len:
         raise ValueError(f"Need at least {seq_len} samples to build sequences, got {len(data)}")
     return np.lib.stride_tricks.sliding_window_view(data, (seq_len, data.shape[1]))[:, 0, :, :].copy()
+
+
+def _build_per_service_sequences(
+    records: list[dict[str, Any]],
+    X_scaled: np.ndarray,
+    labels: np.ndarray,
+    seq_len: int = SEQ_LEN,
+    normal_only: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build sliding sequences independently per service_id (no cross-service windows)."""
+    by_svc: dict[str, list[int]] = {}
+    for idx, rec in enumerate(records):
+        if normal_only and labels[idx] != 0:
+            continue
+        by_svc.setdefault(str(rec["service_id"]), []).append(idx)
+
+    seq_parts: list[np.ndarray] = []
+    label_parts: list[np.ndarray] = []
+    for indices in by_svc.values():
+        if len(indices) < seq_len:
+            continue
+        arr = X_scaled[indices]
+        lbl = labels[indices]
+        seq_parts.append(create_sequences(arr, seq_len))
+        label_parts.append(lbl[seq_len - 1 :])
+
+    if not seq_parts:
+        raise ValueError(f"No service had at least {seq_len} samples for sequence creation")
+    return np.concatenate(seq_parts, axis=0), np.concatenate(label_parts, axis=0)
 
 
 def _build_lstm_class():
@@ -200,55 +290,67 @@ def train_and_export(
     torch.manual_seed(seed)
     np.random.seed(seed)
 
-    records, labels = load_nab_telemetry(use_remote=use_remote)
-    X_raw = build_feature_matrix(records)
-
-    split = int(len(X_raw) * 0.7)
-    X_train_raw, X_val_raw = X_raw[:split], X_raw[split:]
-    y_train, y_val = labels[:split], labels[split:]
+    train_records, y_train, val_records, y_val = load_split_telemetry(use_remote=use_remote)
+    # Build features continuously per service to mirror live streaming, then split cleanly
+    X_train_raw = build_feature_matrix(train_records)
+    X_val_raw = build_feature_matrix(val_records)
 
     # Fit scaler strictly on normal training rows when available
     normal_train = X_train_raw[y_train == 0]
     scaler = StandardScaler()
     scaler.fit(normal_train if len(normal_train) >= 50 else X_train_raw)
 
-    X_train = scaler.transform(X_train_raw).astype(np.float32)
+    X_train_normal = scaler.transform(
+        normal_train if len(normal_train) >= 50 else X_train_raw
+    ).astype(np.float32)
     X_val = scaler.transform(X_val_raw).astype(np.float32)
 
-    # ── 1. Isolation Forest + Optuna HPO ─────────────────────────────────────
+    # ── 1. Isolation Forest + Optuna HPO (PR-AUC, trained on normal baseline) ─
     def objective(trial: optuna.Trial) -> float:
         params = {
-            "n_estimators": trial.suggest_int("n_estimators", 50, 200),
-            "max_samples": trial.suggest_float("max_samples", 0.2, 1.0),
-            "contamination": trial.suggest_float("contamination", 0.01, 0.08),
+            "n_estimators": trial.suggest_int("n_estimators", 80, 220),
+            "max_samples": trial.suggest_float("max_samples", 0.3, 1.0),
+            "contamination": trial.suggest_float("contamination", 0.005, 0.02),
             "random_state": seed,
         }
-        clf = IsolationForest(**params).fit(X_train)
+        clf = IsolationForest(**params).fit(X_train_normal)
         if y_val.sum() > 0:
-            preds = (clf.predict(X_val) == -1).astype(int)
-            return float(f1_score(y_val, preds, zero_division=0))
+            scores = -clf.decision_function(X_val)
+            return float(average_precision_score(y_val, scores))
         return 0.0
 
     study = optuna.create_study(direction="maximize")
     study.optimize(objective, n_trials=n_trials)
-    best_if = IsolationForest(**study.best_params, random_state=seed).fit(X_train)
+    best_if = IsolationForest(**study.best_params, random_state=seed).fit(X_train_normal)
 
-    if_val_scores = -best_if.decision_function(X_val)
-    if_val_preds = (best_if.predict(X_val) == -1).astype(int)
-    if_f1 = float(f1_score(y_val, if_val_preds, zero_division=0)) if y_val.sum() else 0.0
-    if_ap = float(average_precision_score(y_val, if_val_scores)) if y_val.sum() else 0.0
+    if_val_decision = best_if.decision_function(X_val)
+    if_val_normal = if_val_decision[y_val == 0]
+    if_p01 = float(np.percentile(if_val_normal if len(if_val_normal) else if_val_decision, 1))
+    if_p50 = float(np.percentile(if_val_normal if len(if_val_normal) else if_val_decision, 50))
+    if_decision_offset = if_p01
+    if_decision_scale = max(6.0, min(30.0, 2.5 / max(if_p50 - if_p01, 0.05)))
+    threshold_logit = math.log(ANOMALY_THRESHOLD / (1.0 - ANOMALY_THRESHOLD))
+    if_probs = 1.0 / (
+        1.0 + np.exp(np.clip((if_val_decision - if_decision_offset) * if_decision_scale - threshold_logit, -50.0, 50.0))
+    )
+    if_preds = (if_probs >= ANOMALY_THRESHOLD).astype(int)
+    if_f1 = float(f1_score(y_val, if_preds, zero_division=0)) if y_val.sum() else 0.0
+    if_ap = float(average_precision_score(y_val, -if_val_decision)) if y_val.sum() else 0.0
+    if_fpr = float(np.mean(if_preds[y_val == 0])) if (y_val == 0).sum() else 0.0
+    if_recall = float(np.mean(if_preds[y_val == 1])) if y_val.sum() else 0.0
 
     # ── 2. PyTorch LSTM Autoencoder ──────────────────────────────────────────
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    X_train_normal = scaler.transform(normal_train if len(normal_train) >= 50 else X_train_raw).astype(
-        np.float32
+    X_train_scaled = scaler.transform(X_train_raw).astype(np.float32)
+    train_seqs, _ = _build_per_service_sequences(
+        train_records, X_train_scaled, y_train, seq_len=SEQ_LEN, normal_only=True
     )
-    train_seqs = create_sequences(X_train_normal, SEQ_LEN)
-    val_seqs = create_sequences(X_val, SEQ_LEN)
-    val_seq_labels = y_val[SEQ_LEN - 1 :]
+    val_seqs, val_seq_labels = _build_per_service_sequences(
+        val_records, X_val, y_val, seq_len=SEQ_LEN, normal_only=False
+    )
 
     LSTMAutoencoder = _build_lstm_class()
-    lstm_model = LSTMAutoencoder(input_dim=X_train.shape[1], hidden_dim=32).to(device)
+    lstm_model = LSTMAutoencoder(input_dim=X_train_normal.shape[1], hidden_dim=32).to(device)
     optimizer = optim.Adam(lstm_model.parameters(), lr=1e-3)
     criterion = nn.MSELoss()
 
@@ -272,18 +374,22 @@ def train_and_export(
         recon = lstm_model(val_t).cpu().numpy()
     val_mse = np.mean((recon - val_seqs) ** 2, axis=(1, 2))
     normal_val_mse = val_mse[val_seq_labels == 0]
-    p95_normal = float(np.percentile(normal_val_mse if len(normal_val_mse) else val_mse, 95))
-    # Calibrate so p95 normal MSE maps to ANOMALY_THRESHOLD (0.65)
-    lstm_mse_scale = max(p95_normal / -math.log(1.0 - 0.65), 1e-4)
+    p99_normal = float(np.percentile(normal_val_mse if len(normal_val_mse) else val_mse, 99))
+    # Calibrate so p99 normal MSE maps to ANOMALY_THRESHOLD (0.65) -> ~1% FPR
+    lstm_mse_scale = max(p99_normal / -math.log(1.0 - ANOMALY_THRESHOLD), 1e-4)
+    lstm_probs = np.clip(1.0 - np.exp(-val_mse / lstm_mse_scale), 0.0, 1.0)
+    lstm_preds = (lstm_probs >= ANOMALY_THRESHOLD).astype(int)
     lstm_ap = (
         float(average_precision_score(val_seq_labels, val_mse))
         if val_seq_labels.sum()
         else 0.0
     )
+    lstm_fpr = float(np.mean(lstm_preds[val_seq_labels == 0])) if (val_seq_labels == 0).sum() else 0.0
+    lstm_recall = float(np.mean(lstm_preds[val_seq_labels == 1])) if val_seq_labels.sum() else 0.0
 
     # ── 3. Export to ONNX ────────────────────────────────────────────────────
     output_dir.mkdir(parents=True, exist_ok=True)
-    initial_type = [("float_input", FloatTensorType([None, X_train.shape[1]]))]
+    initial_type = [("float_input", FloatTensorType([None, X_train_normal.shape[1]]))]
     opset = {"": 15, "ai.onnx.ml": 3}
 
     scaler_onnx = convert_sklearn(scaler, initial_types=initial_type, target_opset=opset)
@@ -293,7 +399,7 @@ def train_and_export(
     (output_dir / "isolation_forest_v1.onnx").write_bytes(if_onnx.SerializeToString())
 
     lstm_cpu = lstm_model.cpu().eval()
-    dummy_input = torch.randn(1, SEQ_LEN, X_train.shape[1], dtype=torch.float32)
+    dummy_input = torch.randn(1, SEQ_LEN, X_train_normal.shape[1], dtype=torch.float32)
     export_kwargs: dict[str, Any] = {
         "input_names": ["input"],
         "output_names": ["output"],
@@ -308,12 +414,19 @@ def train_and_export(
     metadata = {
         "feature_names": FeatureVector.feature_names(),
         "seq_len": SEQ_LEN,
+        "anomaly_threshold": ANOMALY_THRESHOLD,
         "lstm_mse_scale": round(lstm_mse_scale, 6),
+        "if_decision_offset": round(if_decision_offset, 6),
+        "if_decision_scale": round(if_decision_scale, 6),
         "isolation_forest_params": study.best_params,
         "metrics": {
             "isolation_forest_val_f1": round(if_f1, 4),
             "isolation_forest_val_pr_auc": round(if_ap, 4),
+            "isolation_forest_val_fpr": round(if_fpr, 4),
+            "isolation_forest_val_recall": round(if_recall, 4),
             "lstm_val_pr_auc": round(lstm_ap, 4),
+            "lstm_val_fpr": round(lstm_fpr, 4),
+            "lstm_val_recall": round(lstm_recall, 4),
         },
     }
     (output_dir / "model_metadata.json").write_text(
