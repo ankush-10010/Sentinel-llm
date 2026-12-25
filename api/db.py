@@ -145,6 +145,52 @@ async def create_tables(pool: asyncpg.Pool) -> None:
             CREATE INDEX IF NOT EXISTS idx_healing_svc_ts
                 ON healing_actions (service_id, created_at DESC);
 
+            DO $$
+            BEGIN
+                CREATE EXTENSION IF NOT EXISTS timescaledb;
+
+                IF NOT EXISTS (
+                    SELECT 1 FROM timescaledb_information.hypertables
+                    WHERE hypertable_name = 'metrics_history'
+                ) THEN
+                    ALTER TABLE metrics_history DROP CONSTRAINT IF EXISTS metrics_history_pkey;
+                    ALTER TABLE metrics_history ADD PRIMARY KEY (id, timestamp);
+                    PERFORM create_hypertable(
+                        'metrics_history', 'timestamp',
+                        migrate_data => TRUE, if_not_exists => TRUE
+                    );
+                END IF;
+
+                IF NOT EXISTS (
+                    SELECT 1 FROM timescaledb_information.hypertables
+                    WHERE hypertable_name = 'llm_telemetry'
+                ) THEN
+                    ALTER TABLE llm_telemetry DROP CONSTRAINT IF EXISTS llm_telemetry_pkey;
+                    ALTER TABLE llm_telemetry ADD PRIMARY KEY (id, timestamp);
+                    PERFORM create_hypertable(
+                        'llm_telemetry', 'timestamp',
+                        migrate_data => TRUE, if_not_exists => TRUE
+                    );
+                END IF;
+
+                ALTER TABLE metrics_history SET (
+                    timescaledb.compress,
+                    timescaledb.compress_segmentby = 'service_id'
+                );
+                PERFORM add_compression_policy(
+                    'metrics_history', INTERVAL '1 day', if_not_exists => TRUE
+                );
+                PERFORM add_retention_policy(
+                    'metrics_history', INTERVAL '7 days', if_not_exists => TRUE
+                );
+                PERFORM add_retention_policy(
+                    'llm_telemetry', INTERVAL '7 days', if_not_exists => TRUE
+                );
+            EXCEPTION
+                WHEN undefined_file OR feature_not_supported OR undefined_table THEN
+                    RAISE NOTICE 'TimescaleDB extension unavailable; continuing on plain PostgreSQL.';
+            END $$;
+
             CREATE TABLE IF NOT EXISTS model_ab_results (
                 id                    BIGSERIAL   PRIMARY KEY,
                 service_id            VARCHAR(64) NOT NULL,

@@ -14,6 +14,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.db import create_tables
+from api.observability import observability_middleware
+from api.observability import router as observability_router
 from api.routers import (
     ab_test,
     anomalies,
@@ -21,6 +23,7 @@ from api.routers import (
     healing,
     health,
     incidents,
+    logs,
     metrics,
     services,
     ws,
@@ -75,13 +78,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.middleware("http")(observability_middleware)
+
 # ── Routers ───────────────────────────────────────────────────────────────────
 app.include_router(health.router)
+app.include_router(observability_router)
 app.include_router(services.router, prefix="/api/v1")
 app.include_router(metrics.router, prefix="/api/v1")
 app.include_router(anomalies.router, prefix="/api/v1")
 app.include_router(guardrails.router, prefix="/api/v1")
 app.include_router(incidents.router, prefix="/api/v1")
 app.include_router(healing.router, prefix="/api/v1")
+app.include_router(logs.router, prefix="/api/v1")
 app.include_router(ab_test.router, prefix="/api/v1")
 app.include_router(ws.router)

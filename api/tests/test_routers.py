@@ -244,5 +244,36 @@ async def test_healing_endpoints(client: AsyncClient, mock_db):
     rb_missing = await client.post("/api/v1/healing/actions/999/rollback")
     assert rb_missing.status_code == 404
 
+
+@pytest.mark.asyncio
+async def test_list_logs_endpoint(client: AsyncClient, mock_db):
+    mock_db.fetch.return_value = [
+        {
+            "id": 1,
+            "service_id": "svc-01",
+            "level": "WARN",
+            "log_line": "Prompt injection blocked",
+            "trace_id": "tr-abc",
+        }
+    ]
+    resp = await client.get("/api/v1/logs/?service_id=svc-01&level=warn&trace_id=tr-abc")
+    assert resp.status_code == 200
+    assert resp.json()[0]["trace_id"] == "tr-abc"
+
+
+@pytest.mark.asyncio
+async def test_metrics_and_traceparent_headers(client: AsyncClient):
+    incoming_tid = "0123456789abcdef0123456789abcdef"
+    health = await client.get(
+        "/health", headers={"traceparent": f"00-{incoming_tid}-1111111111111111-01"}
+    )
+    assert health.status_code == 200
+    assert health.headers.get("x-trace-id") == incoming_tid
+    assert health.headers.get("traceparent", "").startswith(f"00-{incoming_tid}-")
+
+    metrics_resp = await client.get("/metrics")
+    assert metrics_resp.status_code == 200
+    assert "sentinel_http_requests_total" in metrics_resp.text
+
     invalid = await client.get("/api/v1/ab-test/timeline?bucket_minutes=0")
     assert invalid.status_code == 422

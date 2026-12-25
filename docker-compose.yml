@@ -41,9 +41,9 @@ services:
       KAFKA_BROKERCONNECT: kafka:29092
       JVM_OPTS: "-Xms32M -Xmx64M"
 
-  # ── Storage ───────────────────────────────────────────────────────────────
+  # ── Storage (TimescaleDB PG16) ────────────────────────────────────────────
   postgres:
-    image: postgres:16-alpine
+    image: timescale/timescaledb:latest-pg16
     container_name: sentinel-postgres
     ports:
       - "5432:5432"
@@ -71,12 +71,7 @@ services:
       timeout: 5s
       retries: 5
 
-  # ── Monitored Services (VRP-style mock) ───────────────────────────────────
-  # Each instance runs with a different ORDER_COUNT to simulate varied load:
-  #   group-small (1-5):  50-100 orders  → baseline
-  #   group-medium (6-10): 200-300 orders → moderate load
-  #   group-heavy (11-15): 400 orders    → heavy load
-  #   group-stress (16-20): 500+ orders  → stress zone
+  # ── Monitored Services (LLM & AI-Agent Gateway Simulator) ─────────────────
   mock-service:
     build:
       context: ./services/mock-service
@@ -88,12 +83,9 @@ services:
       KAFKA_BROKER: kafka:29092
       ANOMALY_RATE: "0.04"          # 4% natural anomaly rate
     deploy:
-      replicas: 5                   # start with 5; scale up with: docker compose up --scale mock-service=20
+      replicas: 5                   # scale up with: docker compose up --scale mock-service=20
 
   # ── Pipeline Consumers ────────────────────────────────────────────────────
-  # Three independent consumers on the same Kafka topics.
-  # Each has its own consumer group → reads from offset 0 independently.
-
   archiver-consumer:
     build:
       context: ./pipeline
@@ -107,6 +99,7 @@ services:
     environment:
       KAFKA_BROKER: kafka:29092
       DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
+      METRICS_PORT: "9100"
 
   threshold-alerter:
     build:
@@ -126,6 +119,30 @@ services:
       REDIS_URL: redis://redis:6379
       CPU_THRESHOLD: "85"
       MEMORY_THRESHOLD: "90"
+      METRICS_PORT: "9101"
+
+  ml-inference-consumer:
+    build:
+      context: ./pipeline
+      dockerfile: Dockerfile
+    command: python -m consumers.ml_inference_consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:29092
+      DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
+      REDIS_URL: redis://redis:6379
+      MODEL_A_VERSION: isolation_forest_v1
+      MODEL_B_VERSION: lstm_v1
+      AB_SPLIT_PERCENT: "50"        # 50% to model A, 50% to model B
+      METRICS_PORT: "9102"
+    volumes:
+      - ./ml/onnx:/app/ml/onnx
 
   distilbert-guardrail-consumer:
     build:
@@ -144,6 +161,7 @@ services:
       DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
       REDIS_URL: redis://redis:6379
       GUARDRAIL_THRESHOLD: "0.55"
+      METRICS_PORT: "9103"
     volumes:
       - ./ml/onnx:/app/ml/onnx
 
@@ -166,6 +184,7 @@ services:
       CORRELATION_WINDOW_SEC: "30"
       INCIDENT_DEDUP_TTL_SEC: "60"
       CORRELATOR_BURST_MIN_EVENTS: "3"
+      METRICS_PORT: "9104"
 
   self-healing-engine:
     build:
@@ -187,28 +206,7 @@ services:
       HEALING_COOLDOWN_SEC: "180"
       HEALING_BLAST_RADIUS_CAP: "0.20"
       HEALING_MAX_ACTIONS_5M: "10"
-
-  ml-inference-consumer:
-    build:
-      context: ./pipeline
-      dockerfile: Dockerfile
-    command: python -m consumers.ml_inference_consumer
-    depends_on:
-      kafka:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    environment:
-      KAFKA_BROKER: kafka:29092
-      DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/sentinelai
-      REDIS_URL: redis://redis:6379
-      MODEL_A_VERSION: isolation_forest_v1
-      MODEL_B_VERSION: lstm_v1
-      AB_SPLIT_PERCENT: "50"        # 50% to model A, 50% to model B
-    volumes:
-      - ./ml/onnx:/app/ml/onnx
+      METRICS_PORT: "9105"
 
   # ── API ───────────────────────────────────────────────────────────────────
   api:
@@ -244,6 +242,36 @@ services:
     environment:
       VITE_API_URL: http://localhost:8000
       VITE_WS_URL: ws://localhost:8000
+
+  # ── Optional Monitoring Profile (Prometheus + Grafana) ───────────────────
+  # Start with: docker compose --profile monitoring up -d
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: sentinel-prometheus
+    profiles: ["monitoring"]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - api
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: sentinel-grafana
+    profiles: ["monitoring"]
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: sentinel
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./infra/monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./infra/monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./infra/monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards/json:ro
+    depends_on:
+      - prometheus
 
 volumes:
   postgres_data:
