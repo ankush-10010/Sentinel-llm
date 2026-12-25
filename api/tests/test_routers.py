@@ -262,7 +262,7 @@ async def test_list_logs_endpoint(client: AsyncClient, mock_db):
 
 
 @pytest.mark.asyncio
-async def test_metrics_and_traceparent_headers(client: AsyncClient):
+async def test_metrics_and_traceparent_headers(client: AsyncClient, mock_db):
     incoming_tid = "0123456789abcdef0123456789abcdef"
     health = await client.get(
         "/health", headers={"traceparent": f"00-{incoming_tid}-1111111111111111-01"}
@@ -277,3 +277,4 @@ async def test_metrics_and_traceparent_headers(client: AsyncClient):
 
     invalid = await client.get("/api/v1/ab-test/timeline?bucket_minutes=0")
     assert invalid.status_code == 422
+    mock_db.fetch.assert_not_awaited()

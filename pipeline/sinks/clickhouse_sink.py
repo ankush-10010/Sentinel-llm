@@ -23,7 +23,7 @@ def _fmt_ts(raw_ts: Any) -> str:
         dt = datetime.fromtimestamp(float(raw_ts), tz=UTC)
     elif isinstance(raw_ts, str):
         try:
-            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(raw_ts)
         except ValueError:
             dt = datetime.now(tz=UTC)
     else:
