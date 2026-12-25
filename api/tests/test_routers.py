@@ -134,5 +134,64 @@ async def test_guardrails_endpoints(client: AsyncClient, mock_db):
     ack_missing = await client.post("/api/v1/guardrails/999/acknowledge")
     assert ack_missing.status_code == 404
 
+
+@pytest.mark.asyncio
+async def test_incidents_endpoints(client: AsyncClient, mock_db):
+    mock_db.fetch.return_value = [
+        {
+            "id": 10,
+            "service_id": "svc-01",
+            "incident_kind": "agent_loop_resource_exhaustion",
+            "severity": "P1",
+            "status": "open",
+            "event_count": 3,
+        }
+    ]
+    resp = await client.get(
+        "/api/v1/incidents/?service_id=svc-01&severity=p1&status=open"
+    )
+    assert resp.status_code == 200
+    assert resp.json()[0]["severity"] == "P1"
+
+    mock_db.fetch.return_value = [
+        {
+            "severity": "P1",
+            "status": "open",
+            "incident_kind": "agent_loop_resource_exhaustion",
+            "total_incidents": 2,
+            "total_correlated_events": 6,
+        }
+    ]
+    stats = await client.get("/api/v1/incidents/stats")
+    assert stats.status_code == 200
+    assert stats.json()[0]["total_incidents"] == 2
+
+    mock_db.fetchrow.return_value = {"id": 10, "severity": "P1", "status": "open"}
+    one = await client.get("/api/v1/incidents/10")
+    assert one.status_code == 200
+    assert one.json()["id"] == 10
+
+    mock_db.fetchrow.return_value = None
+    missing = await client.get("/api/v1/incidents/999")
+    assert missing.status_code == 404
+
+    mock_db.fetchrow.return_value = {"id": 10, "status": "acknowledged"}
+    ack_ok = await client.post("/api/v1/incidents/10/acknowledge")
+    assert ack_ok.status_code == 200
+    assert ack_ok.json()["status"] == "acknowledged"
+
+    mock_db.fetchrow.return_value = None
+    ack_missing = await client.post("/api/v1/incidents/999/acknowledge")
+    assert ack_missing.status_code == 404
+
+    mock_db.fetchrow.return_value = {"id": 10, "status": "resolved"}
+    res_ok = await client.post("/api/v1/incidents/10/resolve")
+    assert res_ok.status_code == 200
+    assert res_ok.json()["status"] == "resolved"
+
+    mock_db.fetchrow.return_value = None
+    res_missing = await client.post("/api/v1/incidents/999/resolve")
+    assert res_missing.status_code == 404
+
     invalid = await client.get("/api/v1/ab-test/timeline?bucket_minutes=0")
     assert invalid.status_code == 422
