@@ -117,11 +117,21 @@ class TestArchiverRouting:
 
 
 class TestThresholdAlerter:
-    def test_save_alert_inserts_into_anomaly_events(self):
+    def test_save_alert_inserts_into_anomaly_events_and_publishes(self):
         pool, conn = _make_mock_pool()
+        conn.fetchval.return_value = 7
+        redis = AsyncMock()
+        producer = MagicMock()
         metric = {"service_id": "svc-1", "timestamp": 1_700_000_000.0, "cpu_percent": 95.0}
-        asyncio.run(save_alert(pool, metric, "cpu_percent > 85.0", 0.67))
-        conn.execute.assert_awaited_once()
+
+        payload = asyncio.run(
+            save_alert(pool, metric, "cpu_percent > 85.0", 0.67, redis=redis, producer=producer)
+        )
+        conn.fetchval.assert_awaited_once()
+        producer.produce.assert_called_once()
+        redis.publish.assert_awaited_once()
+        assert payload["id"] == 7
+        assert payload["event_type"] == "metric"
 
 
 class TestMLInferenceHelpers:

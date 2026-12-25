@@ -99,5 +99,40 @@ async def test_ab_test_endpoints(client: AsyncClient, mock_db):
     assert timeline.status_code == 200
     assert timeline.json()[0]["events"] == 25
 
+
+@pytest.mark.asyncio
+async def test_guardrails_endpoints(client: AsyncClient, mock_db):
+    mock_db.fetch.return_value = [
+        {
+            "id": 1,
+            "service_id": "svc-01",
+            "label": "prompt_injection",
+            "confidence": 0.96,
+            "stage": "prefilter",
+            "acknowledged": False,
+        }
+    ]
+    resp = await client.get(
+        "/api/v1/guardrails/?service_id=svc-01&label=prompt_injection&unacked_only=true"
+    )
+    assert resp.status_code == 200
+    assert resp.json()[0]["label"] == "prompt_injection"
+
+    mock_db.fetch.return_value = [
+        {"label": "prompt_injection", "stage": "prefilter", "total_events": 4, "avg_confidence": 0.95}
+    ]
+    stats = await client.get("/api/v1/guardrails/stats")
+    assert stats.status_code == 200
+    assert stats.json()[0]["total_events"] == 4
+
+    mock_db.fetchrow.return_value = {"id": 1}
+    ack_ok = await client.post("/api/v1/guardrails/1/acknowledge")
+    assert ack_ok.status_code == 200
+    assert ack_ok.json() == {"id": 1, "acknowledged": True}
+
+    mock_db.fetchrow.return_value = None
+    ack_missing = await client.post("/api/v1/guardrails/999/acknowledge")
+    assert ack_missing.status_code == 404
+
     invalid = await client.get("/api/v1/ab-test/timeline?bucket_minutes=0")
     assert invalid.status_code == 422

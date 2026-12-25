@@ -1,4 +1,6 @@
-"""Unit tests for WebSocket live-feed, DB helpers, and FastAPI lifespan."""
+"""Unit tests for Redis Pub/Sub WebSocket live-feed, DB helpers, and FastAPI lifespan."""
+import asyncio
+import json
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -7,7 +9,14 @@ from fastapi import WebSocketDisconnect
 
 from api.db import create_tables, get_db
 from api.main import app, lifespan
-from api.routers.ws import live_feed
+from api.routers.ws import (
+    CLIENT_QUEUE_MAXSIZE,
+    _client_queues,
+    _decode_pubsub_message,
+    broadcast_event,
+    live_feed,
+    stop_pubsub_listener,
+)
 
 
 def _make_mock_pool(conn: AsyncMock) -> MagicMock:
@@ -56,32 +65,64 @@ async def test_lifespan_initializes_and_closes_resources():
 
 
 @pytest.mark.asyncio
-async def test_websocket_live_feed_streams_new_events_and_disconnects():
-    conn = AsyncMock()
-    conn.fetchrow.return_value = {"max_id": 5}
-    conn.fetch.return_value = [
-        {
-            "id": 6,
-            "service_id": "svc-01",
-            "timestamp": datetime(2026, 1, 1, tzinfo=UTC),
-            "event_type": "metric",
-            "anomaly_score": 0.91,
-            "model_version": "threshold_v1",
-            "details": '{"value": 95}',
-        }
-    ]
-    pool = _make_mock_pool(conn)
+async def test_websocket_redis_pubsub_fanout_and_bounded_queue():
+    payload = {
+        "id": 6,
+        "service_id": "svc-01",
+        "timestamp": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
+        "event_type": "guardrail",
+        "anomaly_score": 0.94,
+        "model_version": "distilbert_guardrail_int8",
+        "details": {"label": "prompt_injection"},
+    }
+    pubsub = AsyncMock()
+    calls = 0
+
+    async def _fake_get_message(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"type": "message", "channel": "sentinel:guardrails", "data": json.dumps(payload)}
+        await asyncio.sleep(0.05)
+        return None
+
+    pubsub.get_message = AsyncMock(side_effect=_fake_get_message)
+    redis_client = MagicMock()
+    redis_client.pubsub.return_value = pubsub
 
     websocket = MagicMock()
     websocket.accept = AsyncMock()
-    websocket.send_json = AsyncMock()
-    websocket.app.state.db_pool = pool
+    websocket.send_json = AsyncMock(side_effect=[None, WebSocketDisconnect()])
+    websocket.app.state.redis = redis_client
 
-    with patch("api.routers.ws.asyncio.sleep", AsyncMock(side_effect=WebSocketDisconnect())):
-        await live_feed(websocket)
+    task = asyncio.create_task(live_feed(websocket))
+    await asyncio.sleep(0.05)
+    # Push second message directly so send_json triggers WebSocketDisconnect cleanly
+    broadcast_event({"id": 7, "event_type": "metric"})
+    await task
+    await stop_pubsub_listener()
 
     websocket.accept.assert_awaited_once()
-    websocket.send_json.assert_awaited_once()
-    sent_payload = websocket.send_json.await_args.args[0]
+    sent_payload = websocket.send_json.await_args_list[0].args[0]
     assert sent_payload["id"] == 6
-    assert sent_payload["details"] == {"value": 95}
+    assert sent_payload["channel"] == "sentinel:guardrails"
+    assert len(_client_queues) == 0
+
+
+def test_decode_pubsub_message_and_slow_client_eviction():
+    assert _decode_pubsub_message({"type": "subscribe", "data": 1}) is None
+    assert _decode_pubsub_message({"type": "message", "data": "not-json"}) is None
+    decoded = _decode_pubsub_message(
+        {"type": "message", "channel": b"sentinel:anomalies", "data": b'{"id": 1}'}
+    )
+    assert decoded == {"id": 1, "channel": "sentinel:anomalies"}
+
+    q: asyncio.Queue = asyncio.Queue(maxsize=CLIENT_QUEUE_MAXSIZE)
+    _client_queues.add(q)
+    try:
+        for idx in range(CLIENT_QUEUE_MAXSIZE + 5):
+            broadcast_event({"seq": idx})
+        assert q.qsize() == CLIENT_QUEUE_MAXSIZE
+        assert q.get_nowait()["seq"] == 5
+    finally:
+        _client_queues.discard(q)
