@@ -14,7 +14,16 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.db import create_tables
-from api.routers import ab_test, anomalies, guardrails, health, incidents, metrics, services, ws
+from api.routers import (
+    ab_test,
+    anomalies,
+    guardrails,
+    health,
+    incidents,
+    metrics,
+    services,
+    ws,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
