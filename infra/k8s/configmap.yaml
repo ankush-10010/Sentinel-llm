@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sentinelai-config
+  namespace: sentinelai
+data:
+  KAFKA_BROKER: "kafka:29092"
+  REDIS_URL: "redis://redis:6379"
+  AB_SPLIT_PERCENT: "50"
+  CPU_THRESHOLD: "85"
+  MEMORY_THRESHOLD: "90"
+  GUARDRAIL_THRESHOLD: "0.55"
+  CORRELATION_WINDOW_SEC: "30"
+  INCIDENT_DEDUP_TTL_SEC: "60"
+  HEALING_MODE: "shadow"
+  HEALING_COOLDOWN_SEC: "180"
+  HEALING_BLAST_RADIUS_CAP: "0.20"
+  HEALING_MAX_ACTIONS_5M: "10"

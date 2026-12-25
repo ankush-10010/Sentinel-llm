@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sentinelai-frontend
+  namespace: sentinelai
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sentinelai-frontend
+  template:
+    metadata:
+      labels:
+        app: sentinelai-frontend
+    spec:
+      containers:
+        - name: frontend
+          image: ghcr.io/ankush-10010/sentinelai-frontend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+          env:
+            - name: VITE_API_URL
+              value: "http://localhost:8000"
+            - name: VITE_WS_URL
+              value: "ws://localhost:8000"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sentinelai-frontend
+  namespace: sentinelai
+spec:
+  selector:
+    app: sentinelai-frontend
+  ports:
+    - port: 3000
+      targetPort: 3000
+  type: ClusterIP

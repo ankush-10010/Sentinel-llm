@@ -1,0 +1,263 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ml-inference-consumer
+  namespace: sentinelai
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ml-inference-consumer
+  template:
+    metadata:
+      labels:
+        app: ml-inference-consumer
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9102"
+    spec:
+      containers:
+        - name: ml-inference-consumer
+          image: ghcr.io/ankush-10010/sentinelai-pipeline:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "consumers.ml_inference_consumer"]
+          envFrom:
+            - configMapRef:
+                name: sentinelai-config
+            - secretRef:
+                name: sentinelai-secrets
+          env:
+            - name: METRICS_PORT
+              value: "9102"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 384Mi
+            limits:
+              cpu: 1000m
+              memory: 768Mi
+          volumeMounts:
+            - name: onnx-models
+              mountPath: /app/ml/onnx
+              readOnly: true
+      volumes:
+        - name: onnx-models
+          persistentVolumeClaim:
+            claimName: sentinelai-onnx-pvc
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ml-inference-consumer-hpa
+  namespace: sentinelai
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ml-inference-consumer
+  minReplicas: 1
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: distilbert-guardrail-consumer
+  namespace: sentinelai
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: distilbert-guardrail-consumer
+  template:
+    metadata:
+      labels:
+        app: distilbert-guardrail-consumer
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9103"
+    spec:
+      containers:
+        - name: distilbert-guardrail-consumer
+          image: ghcr.io/ankush-10010/sentinelai-pipeline:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "consumers.distilbert_guardrail_consumer"]
+          envFrom:
+            - configMapRef:
+                name: sentinelai-config
+            - secretRef:
+                name: sentinelai-secrets
+          env:
+            - name: METRICS_PORT
+              value: "9103"
+          resources:
+            requests:
+              cpu: 300m
+              memory: 512Mi
+            limits:
+              cpu: 1500m
+              memory: 1024Mi
+          volumeMounts:
+            - name: onnx-models
+              mountPath: /app/ml/onnx
+              readOnly: true
+      volumes:
+        - name: onnx-models
+          persistentVolumeClaim:
+            claimName: sentinelai-onnx-pvc
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: distilbert-guardrail-consumer-hpa
+  namespace: sentinelai
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: distilbert-guardrail-consumer
+  minReplicas: 1
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: incident-correlator
+  namespace: sentinelai
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: incident-correlator
+  template:
+    metadata:
+      labels:
+        app: incident-correlator
+    spec:
+      containers:
+        - name: incident-correlator
+          image: ghcr.io/ankush-10010/sentinelai-pipeline:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "consumers.incident_correlator"]
+          envFrom:
+            - configMapRef:
+                name: sentinelai-config
+            - secretRef:
+                name: sentinelai-secrets
+          env:
+            - name: METRICS_PORT
+              value: "9104"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: self-healing-engine
+  namespace: sentinelai
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: self-healing-engine
+  template:
+    metadata:
+      labels:
+        app: self-healing-engine
+    spec:
+      containers:
+        - name: self-healing-engine
+          image: ghcr.io/ankush-10010/sentinelai-pipeline:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "consumers.self_healing_engine"]
+          envFrom:
+            - configMapRef:
+                name: sentinelai-config
+            - secretRef:
+                name: sentinelai-secrets
+          env:
+            - name: METRICS_PORT
+              value: "9105"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: archiver-consumer
+  namespace: sentinelai
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: archiver-consumer
+  template:
+    metadata:
+      labels:
+        app: archiver-consumer
+    spec:
+      containers:
+        - name: archiver-consumer
+          image: ghcr.io/ankush-10010/sentinelai-pipeline:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "consumers.archiver_consumer"]
+          envFrom:
+            - configMapRef:
+                name: sentinelai-config
+            - secretRef:
+                name: sentinelai-secrets
+          env:
+            - name: METRICS_PORT
+              value: "9100"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: threshold-alerter
+  namespace: sentinelai
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: threshold-alerter
+  template:
+    metadata:
+      labels:
+        app: threshold-alerter
+    spec:
+      containers:
+        - name: threshold-alerter
+          image: ghcr.io/ankush-10010/sentinelai-pipeline:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "consumers.threshold_alerter"]
+          envFrom:
+            - configMapRef:
+                name: sentinelai-config
+            - secretRef:
+                name: sentinelai-secrets
+          env:
+            - name: METRICS_PORT
+              value: "9101"
