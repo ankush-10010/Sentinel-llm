@@ -193,5 +193,56 @@ async def test_incidents_endpoints(client: AsyncClient, mock_db):
     res_missing = await client.post("/api/v1/incidents/999/resolve")
     assert res_missing.status_code == 404
 
+
+@pytest.mark.asyncio
+async def test_healing_endpoints(client: AsyncClient, mock_db):
+    redis = AsyncMock()
+    redis.get.side_effect = lambda key: "shadow" if "mode" in key else None
+    redis.smembers.return_value = {"svc-01"}
+    redis.zcard.return_value = 1
+    app.state.redis = redis
+
+    mock_db.fetch.return_value = [
+        {
+            "id": 1,
+            "service_id": "svc-01",
+            "action": "break_agent_loop",
+            "mode": "shadow",
+            "status": "proposed",
+            "executed": False,
+        }
+    ]
+    actions = await client.get("/api/v1/healing/actions?service_id=svc-01&mode=shadow&status=proposed")
+    assert actions.status_code == 200
+    assert actions.json()[0]["action"] == "break_agent_loop"
+
+    mock_db.fetch.return_value = [{"mode": "shadow", "status": "proposed", "total": 3}]
+    status = await client.get("/api/v1/healing/status")
+    assert status.status_code == 200
+    assert status.json()["mode"] == "shadow"
+    assert status.json()["circuit_breaker_open"] is False
+
+    mode_resp = await client.post("/api/v1/healing/mode", json={"mode": "active"})
+    assert mode_resp.status_code == 200
+    assert mode_resp.json() == {"mode": "active"}
+
+    reset_resp = await client.post("/api/v1/healing/circuit-breaker/reset")
+    assert reset_resp.status_code == 200
+    assert reset_resp.json()["reset"] is True
+
+    mock_db.fetchrow.return_value = {
+        "id": 1,
+        "service_id": "svc-01",
+        "control_key": "control:svc-01:max_steps",
+        "status": "rolled_back",
+    }
+    rb_ok = await client.post("/api/v1/healing/actions/1/rollback")
+    assert rb_ok.status_code == 200
+    assert rb_ok.json()["status"] == "rolled_back"
+
+    mock_db.fetchrow.return_value = None
+    rb_missing = await client.post("/api/v1/healing/actions/999/rollback")
+    assert rb_missing.status_code == 404
+
     invalid = await client.get("/api/v1/ab-test/timeline?bucket_minutes=0")
     assert invalid.status_code == 422
