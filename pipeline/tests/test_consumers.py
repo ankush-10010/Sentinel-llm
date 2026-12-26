@@ -17,7 +17,7 @@ from pipeline.consumers.ml_inference_consumer import (
     prepare_model_input,
     run_inference,
 )
-from pipeline.consumers.threshold_alerter import save_alert
+from pipeline.consumers.threshold_alerter import save_alert, should_emit_alert
 
 
 def _make_mock_pool():
@@ -132,6 +132,28 @@ class TestThresholdAlerter:
         redis.publish.assert_awaited_once()
         assert payload["id"] == 7
         assert payload["event_type"] == "metric"
+
+    def test_should_emit_alert_enforces_per_service_metric_cooldown(self):
+        store: dict[str, str] = {}
+        redis = AsyncMock()
+
+        async def _set(key, val, ex=None, nx=False):
+            if nx and key in store:
+                return False
+            store[key] = val
+            return True
+
+        redis.set.side_effect = _set
+
+        async def _run():
+            first_cpu = await should_emit_alert(redis, "svc-1", "cpu", cooldown_sec=10)
+            dup_cpu = await should_emit_alert(redis, "svc-1", "cpu", cooldown_sec=10)
+            first_mem = await should_emit_alert(redis, "svc-1", "memory", cooldown_sec=10)
+            other_svc = await should_emit_alert(redis, "svc-2", "cpu", cooldown_sec=10)
+            no_redis = await should_emit_alert(None, "svc-1", "cpu", cooldown_sec=10)
+            return first_cpu, dup_cpu, first_mem, other_svc, no_redis
+
+        assert asyncio.run(_run()) == (True, False, True, True, True)
 
 
 class TestMLInferenceHelpers:

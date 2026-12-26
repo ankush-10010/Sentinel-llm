@@ -168,6 +168,8 @@ class CorrelationBuffer:
             slot = _ServiceSlot(last_seen=ts)
             self._services[service_id] = slot
         else:
+            if (slot.last_seen - ts) > self.window_seconds:
+                return None
             slot.last_seen = max(slot.last_seen, ts)
             self._services.move_to_end(service_id)
 
@@ -177,17 +179,18 @@ class CorrelationBuffer:
         else:
             slot.anomalies.append(normalized)
 
-        self._evict_stale(ts)
-        anomalies = self._prune_window(slot.anomalies, ts)
-        guardrails = self._prune_window(slot.guardrails, ts)
+        ref_ts = slot.last_seen
+        self._evict_stale(ref_ts)
+        anomalies = self._prune_window(slot.anomalies, ref_ts)
+        guardrails = self._prune_window(slot.guardrails, ref_ts)
 
-        candidate = self._evaluate(service_id, anomalies, guardrails, ts)
+        candidate = self._evaluate(service_id, anomalies, guardrails, ref_ts)
         if candidate is None:
             return None
 
         dedup_key = f"{service_id}:{candidate['incident_kind']}"
         existing = self._active.get(dedup_key)
-        if existing is not None and (ts - existing[2]) <= self.dedup_ttl_seconds:
+        if existing is not None and (ref_ts - existing[2]) <= self.dedup_ttl_seconds:
             inc_id, prev_sev, _, prev_count = existing
             new_sev = (
                 candidate["severity"]
@@ -195,7 +198,7 @@ class CorrelationBuffer:
                 else prev_sev
             )
             new_count = prev_count + 1
-            self._active[dedup_key] = (inc_id, new_sev, ts, new_count)
+            self._active[dedup_key] = (inc_id, new_sev, ref_ts, new_count)
             self._active.move_to_end(dedup_key)
             candidate["id"] = inc_id
             candidate["severity"] = new_sev
@@ -203,7 +206,7 @@ class CorrelationBuffer:
             candidate["dedup_key"] = dedup_key
             return ("update", candidate)
 
-        self._active[dedup_key] = (None, candidate["severity"], ts, candidate["event_count"])
+        self._active[dedup_key] = (None, candidate["severity"], ref_ts, candidate["event_count"])
         candidate["dedup_key"] = dedup_key
         return ("create", candidate)
 

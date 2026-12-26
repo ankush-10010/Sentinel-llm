@@ -49,6 +49,9 @@ def _make_fake_redis(mode: str = "shadow", cb_open: bool = False):
         for k in keys:
             store.pop(k, None)
 
+    async def _exists(key):
+        return 1 if key in store else 0
+
     async def _sadd(key, val):
         active_set.add(val)
 
@@ -73,6 +76,7 @@ def _make_fake_redis(mode: str = "shadow", cb_open: bool = False):
     redis.set.side_effect = _set
     redis.setex.side_effect = _setex
     redis.delete.side_effect = _delete
+    redis.exists.side_effect = _exists
     redis.sadd.side_effect = _sadd
     redis.srem.side_effect = _srem
     redis.smembers.side_effect = _smembers
@@ -175,5 +179,64 @@ def test_blast_radius_circuit_breaker_and_rollback():
     assert a2["status"] == "blocked_circuit_breaker"
     assert redis._store[REDIS_CB_KEY] == "open"
     assert "control:svc-1:active_model" not in redis._store
+    assert "heal:active:svc-1" not in redis._store
     assert "svc-1" not in redis._active_set
     conn.execute.assert_awaited()
+
+
+def test_shadow_mode_deduplicates_repeated_proposals():
+    pool, _ = _make_mock_pool(action_id=14)
+    redis = _make_fake_redis(mode="shadow")
+    producer = MagicMock()
+    incident = {
+        "id": 9,
+        "service_id": "svc-agent",
+        "incident_kind": "agent_loop_resource_exhaustion",
+        "severity": "P1",
+        "peak_score": 0.95,
+    }
+
+    async def _run():
+        first = await handle_incident(incident, pool=pool, redis=redis, producer=producer, now_ts=1000.0)
+        dup = await handle_incident(incident, pool=pool, redis=redis, producer=producer, now_ts=1010.0)
+        return first, dup
+
+    first, dup = asyncio.run(_run())
+    assert first is not None and first["status"] == "proposed"
+    assert dup is None
+    assert producer.produce.call_count == 1
+    assert redis.publish.await_count == 1
+
+
+def test_expired_active_service_is_pruned_before_blast_radius_check():
+    # After svc-1's TTL key expires, svc-2 must execute cleanly without tripping 20% cap
+    pool, _ = _make_mock_pool(action_id=91, total_services=5)
+    redis = _make_fake_redis(mode="active")
+    producer = MagicMock()
+
+    async def _run():
+        a1 = await handle_incident(
+            {"id": 1, "service_id": "svc-1", "incident_kind": "provider_timeout_latency", "severity": "P1"},
+            pool=pool,
+            redis=redis,
+            producer=producer,
+            now_ts=1000.0,
+        )
+        # Simulate TTL expiry of control + heal:active keys for svc-1
+        redis._store.pop("control:svc-1:active_model", None)
+        redis._store.pop("heal:active:svc-1", None)
+        a2 = await handle_incident(
+            {"id": 2, "service_id": "svc-2", "incident_kind": "provider_timeout_latency", "severity": "P1"},
+            pool=pool,
+            redis=redis,
+            producer=producer,
+            now_ts=1400.0,
+        )
+        return a1, a2
+
+    a1, a2 = asyncio.run(_run())
+    assert a1["status"] == "executed"
+    assert a2["status"] == "executed"
+    assert "svc-1" not in redis._active_set
+    assert "svc-2" in redis._active_set
+    assert REDIS_CB_KEY not in redis._store
