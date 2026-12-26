@@ -221,6 +221,15 @@ async def test_healing_endpoints(client: AsyncClient, mock_db):
     assert status.status_code == 200
     assert status.json()["mode"] == "shadow"
     assert status.json()["circuit_breaker_open"] is False
+    assert status.json()["active_mitigations"] == ["svc-01"]
+
+    # Expired active service is pruned from status response and Redis set
+    redis.smembers.return_value = {"svc-active", "svc-expired"}
+    redis.exists.side_effect = lambda key: 1 if key.endswith("svc-active") else 0
+    pruned_status = await client.get("/api/v1/healing/status")
+    assert pruned_status.status_code == 200
+    assert pruned_status.json()["active_mitigations"] == ["svc-active"]
+    redis.srem.assert_awaited_with("sentinel:healing:active_services", "svc-expired")
 
     mode_resp = await client.post("/api/v1/healing/mode", json={"mode": "active"})
     assert mode_resp.status_code == 200

@@ -69,6 +69,7 @@ REDIS_HEALING_CHANNEL = "sentinel:healing"
 REDIS_MODE_KEY = "sentinel:healing:mode"
 REDIS_CB_KEY = "sentinel:healing:circuit_breaker"
 REDIS_ACTIVE_SET_KEY = "sentinel:healing:active_services"
+REDIS_ACTIVE_KEY_PREFIX = "heal:active:"
 REDIS_RECENT_ZSET_KEY = "sentinel:healing:recent_actions"
 
 
@@ -183,6 +184,18 @@ async def _get_total_active_services(pool: asyncpg.Pool) -> int:
     return max(int(count or 0), 1)
 
 
+async def prune_expired_active_services(redis: aioredis.Redis) -> set[str]:
+    """Return active mitigated services after removing entries whose TTL expired."""
+    active_services = set(await redis.smembers(REDIS_ACTIVE_SET_KEY) or set())
+    still_active: set[str] = set()
+    for svc in active_services:
+        if await redis.exists(f"{REDIS_ACTIVE_KEY_PREFIX}{svc}"):
+            still_active.add(svc)
+        else:
+            await redis.srem(REDIS_ACTIVE_SET_KEY, svc)
+    return still_active
+
+
 async def evaluate_circuit_breaker(
     pool: asyncpg.Pool,
     redis: aioredis.Redis,
@@ -205,7 +218,7 @@ async def evaluate_circuit_breaker(
         await redis.set(REDIS_CB_KEY, "open")
         return False, f"rate_cap_exceeded ({recent_count}/{MAX_ACTIONS_PER_5M} in 5m)"
 
-    active_services = set(await redis.smembers(REDIS_ACTIVE_SET_KEY) or set())
+    active_services = await prune_expired_active_services(redis)
     if service_id not in active_services:
         projected = len(active_services) + 1
         total_services = await _get_total_active_services(pool)
@@ -321,7 +334,7 @@ async def rollback_action(
     reason: str = "post_action_health_check_failed",
 ) -> None:
     """Delete applied Redis control override and mark healing action rolled back."""
-    await redis.delete(control_key)
+    await redis.delete(control_key, f"{REDIS_ACTIVE_KEY_PREFIX}{service_id}")
     await redis.srem(REDIS_ACTIVE_SET_KEY, service_id)
     async with pool.acquire() as conn:
         await conn.execute(
@@ -353,8 +366,14 @@ async def handle_incident(
     service_id = str(incident.get("service_id") or "unknown")
     mode = await get_effective_mode(redis)
 
-    # 1. Shadow mode: log proposal only, zero Redis control mutation
+    # 1. Shadow mode: log one proposal per cooldown window, zero Redis control mutation
     if mode == "shadow":
+        shadow_cooldown_key = f"heal:shadow_cooldown:{service_id}:{playbook.action}"
+        if not await redis.set(shadow_cooldown_key, "1", ex=COOLDOWN_SEC, nx=True):
+            logger.debug(
+                f"Shadow proposal deduplicated for {service_id}:{playbook.action} ({COOLDOWN_SEC}s)"
+            )
+            return None
         return await _record_and_broadcast(
             pool,
             redis,
@@ -401,8 +420,9 @@ async def handle_incident(
             now_ts=ts,
         )
 
-    # 4. Execute control override in Redis & track blast radius
+    # 4. Execute control override in Redis & track blast radius with matching TTL
     await redis.setex(playbook.control_key, CONTROL_TTL_SEC, playbook.control_value)
+    await redis.setex(f"{REDIS_ACTIVE_KEY_PREFIX}{service_id}", CONTROL_TTL_SEC, "1")
     await redis.sadd(REDIS_ACTIVE_SET_KEY, service_id)
     await redis.zadd(REDIS_RECENT_ZSET_KEY, {f"{service_id}:{ts}": ts})
     await redis.expire(REDIS_RECENT_ZSET_KEY, 600)

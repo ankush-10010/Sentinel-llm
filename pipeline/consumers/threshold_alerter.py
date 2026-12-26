@@ -38,8 +38,22 @@ DATABASE_URL = os.getenv(
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 CPU_THRESHOLD = float(os.getenv("CPU_THRESHOLD", "85"))
 MEMORY_THRESHOLD = float(os.getenv("MEMORY_THRESHOLD", "90"))
+THRESHOLD_COOLDOWN_SEC = int(os.getenv("THRESHOLD_COOLDOWN_SEC", "10"))
 ANOMALY_EVENTS_TOPIC = "anomaly-events"
 REDIS_ANOMALY_CHANNEL = "sentinel:anomalies"
+
+
+async def should_emit_alert(
+    redis: aioredis.Redis | None,
+    service_id: str,
+    metric_name: str,
+    cooldown_sec: int = THRESHOLD_COOLDOWN_SEC,
+) -> bool:
+    """Atomically gate repeated threshold alerts per service and metric."""
+    if redis is None or cooldown_sec <= 0:
+        return True
+    cooldown_key = f"threshold_cooldown:{service_id}:{metric_name}"
+    return bool(await redis.set(cooldown_key, "1", ex=cooldown_sec, nx=True))
 
 
 async def get_pool() -> asyncpg.Pool:
@@ -135,13 +149,17 @@ async def run() -> None:
             cpu = metric.get("cpu_percent", 0)
             mem = metric.get("memory_percent", 0)
 
-            if cpu > CPU_THRESHOLD:
+            if cpu > CPU_THRESHOLD and await should_emit_alert(
+                redis, metric["service_id"], "cpu"
+            ):
                 score = min(1.0, (cpu - CPU_THRESHOLD) / (100 - CPU_THRESHOLD))
                 await save_alert(
                     pool, metric, f"cpu_percent > {CPU_THRESHOLD}", score, redis, producer
                 )
 
-            if mem > MEMORY_THRESHOLD:
+            if mem > MEMORY_THRESHOLD and await should_emit_alert(
+                redis, metric["service_id"], "memory"
+            ):
                 score = min(1.0, (mem - MEMORY_THRESHOLD) / (100 - MEMORY_THRESHOLD))
                 await save_alert(
                     pool, metric, f"memory_percent > {MEMORY_THRESHOLD}", score, redis, producer

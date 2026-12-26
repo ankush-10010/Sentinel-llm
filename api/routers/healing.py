@@ -11,6 +11,7 @@ router = APIRouter(prefix="/healing", tags=["Self-Healing"])
 REDIS_MODE_KEY = "sentinel:healing:mode"
 REDIS_CB_KEY = "sentinel:healing:circuit_breaker"
 REDIS_ACTIVE_SET_KEY = "sentinel:healing:active_services"
+REDIS_ACTIVE_KEY_PREFIX = "heal:active:"
 REDIS_RECENT_ZSET_KEY = "sentinel:healing:recent_actions"
 
 
@@ -69,7 +70,13 @@ async def healing_status(
     redis = request.app.state.redis
     mode = await redis.get(REDIS_MODE_KEY) or "shadow"
     cb_open = (await redis.get(REDIS_CB_KEY)) == "open"
-    active_services = sorted(await redis.smembers(REDIS_ACTIVE_SET_KEY) or set())
+    raw_active = await redis.smembers(REDIS_ACTIVE_SET_KEY) or set()
+    active_services: list[str] = []
+    for svc in sorted(raw_active):
+        if await redis.exists(f"{REDIS_ACTIVE_KEY_PREFIX}{svc}"):
+            active_services.append(svc)
+        else:
+            await redis.srem(REDIS_ACTIVE_SET_KEY, svc)
     recent_5m = int(await redis.zcard(REDIS_RECENT_ZSET_KEY) or 0)
 
     counts = await db.fetch(
@@ -105,7 +112,10 @@ async def set_healing_mode(body: HealingModeRequest, request: Request):
 )
 async def reset_circuit_breaker(request: Request):
     redis = request.app.state.redis
-    await redis.delete(REDIS_CB_KEY, REDIS_ACTIVE_SET_KEY, REDIS_RECENT_ZSET_KEY)
+    active_services = await redis.smembers(REDIS_ACTIVE_SET_KEY) or set()
+    keys_to_delete = [REDIS_CB_KEY, REDIS_ACTIVE_SET_KEY, REDIS_RECENT_ZSET_KEY]
+    keys_to_delete.extend(f"{REDIS_ACTIVE_KEY_PREFIX}{svc}" for svc in active_services)
+    await redis.delete(*keys_to_delete)
     return {"circuit_breaker_open": False, "reset": True}
 
 
@@ -131,6 +141,6 @@ async def rollback_healing_action(
         raise HTTPException(status_code=404, detail="Healing action not found")
 
     redis = request.app.state.redis
-    await redis.delete(row["control_key"])
+    await redis.delete(row["control_key"], f"{REDIS_ACTIVE_KEY_PREFIX}{row['service_id']}")
     await redis.srem(REDIS_ACTIVE_SET_KEY, row["service_id"])
     return dict(row)

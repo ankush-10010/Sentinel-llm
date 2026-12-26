@@ -172,3 +172,58 @@ def test_correlation_buffer_evicts_lru_and_expired_services():
 
     buf.ingest("anomaly-events", {"service_id": "s4", "timestamp": now + 1.0, "anomaly_score": 0.7})
     assert buf.active_service_count() == 1
+
+
+def test_late_out_of_order_event_does_not_evict_newer_alerts():
+    buf = CorrelationBuffer(window_seconds=30.0, dedup_ttl_seconds=60.0, burst_min_events=3)
+    assert (
+        buf.ingest(
+            "anomaly-events",
+            {"service_id": "svc-ooo", "timestamp": 1000.0, "anomaly_score": 0.9, "model_version": "if_v1"},
+        )
+        is None
+    )
+    # Very late event (>30s behind newest) must be ignored and keep t=1000.0 intact
+    assert (
+        buf.ingest(
+            "anomaly-events",
+            {"service_id": "svc-ooo", "timestamp": 900.0, "anomaly_score": 0.9, "model_version": "if_v1"},
+        )
+        is None
+    )
+    correlated = buf.ingest(
+        "guardrail-events",
+        {
+            "service_id": "svc-ooo",
+            "timestamp": 1005.0,
+            "event_type": "guardrail",
+            "label": "agent_loop_error",
+            "confidence": 0.95,
+        },
+    )
+    assert correlated is not None
+    action, candidate = correlated
+    assert action == "create"
+    assert candidate["incident_kind"] == "agent_loop_resource_exhaustion"
+
+    # Moderately late event (within 30s) still correlates with the newer event
+    assert (
+        buf.ingest(
+            "anomaly-events",
+            {"service_id": "svc-mid", "timestamp": 1000.0, "anomaly_score": 0.85, "model_version": "if_v1"},
+        )
+        is None
+    )
+    mid_correlated = buf.ingest(
+        "guardrail-events",
+        {
+            "service_id": "svc-mid",
+            "timestamp": 985.0,
+            "event_type": "guardrail",
+            "label": "provider_timeout",
+            "confidence": 0.92,
+        },
+    )
+    assert mid_correlated is not None
+    assert mid_correlated[0] == "create"
+    assert mid_correlated[1]["incident_kind"] == "provider_timeout_latency"
