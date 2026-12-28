@@ -8,6 +8,7 @@ from pipeline.consumers.distilbert_guardrail_consumer import (
     GuardrailTokenizer,
     ensure_tables,
     extract_guardrail_text,
+    infer_guardrail_batch,
     process_batch,
 )
 from pipeline.guardrail_prefilter import LABEL_TO_ID
@@ -110,3 +111,29 @@ def test_process_batch_cascade_prefilter_and_onnx_escalation(tmp_path):
     session.run.assert_called_once()
     assert producer.produce.call_count == 2
     assert redis.publish.await_count == 2
+
+
+def test_sliding_window_chunking_catches_late_attack(tmp_path):
+    vocab = tmp_path / "vocab.txt"
+    vocab.write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\nbenign\nagent\nloop\n", encoding="utf-8")
+    tok = GuardrailTokenizer(tmp_path, max_length=12)
+    long_text = " ".join(["benign"] * 28 + ["agent", "loop"])
+    chunks = tok.encode_chunks(long_text, stride=8, max_chunks=4)
+    assert chunks["input_ids"].shape[0] >= 3
+    assert chunks["input_ids"].shape[0] <= 4
+    assert chunks["input_ids"].shape[1] == 12
+
+    # First chunks look normal; final chunk flags prompt_injection
+    n_chunks = int(chunks["input_ids"].shape[0])
+    logits = np.full((n_chunks, len(LABEL_TO_ID)), -4.0, dtype=np.float32)
+    logits[:-1, LABEL_TO_ID["normal"]] = 5.0
+    logits[-1, LABEL_TO_ID["prompt_injection"]] = 5.0
+    session = MagicMock()
+    session.run.return_value = [logits]
+
+    preds = infer_guardrail_batch(
+        session, tok, [long_text], use_chunking=True, stride=8, max_chunks=4
+    )
+    assert len(preds) == 1
+    assert preds[0][0] == "prompt_injection"
+    assert preds[0][1] > 0.9

@@ -20,6 +20,7 @@ env/
 *.onnx
 ml/onnx/
 ml/data/
+ml/artifacts/
 *.pkl
 *.joblib
 *.pt

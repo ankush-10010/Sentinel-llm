@@ -28,7 +28,12 @@ import redis.asyncio as aioredis
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 try:
-    from pipeline.guardrail_prefilter import ID_TO_LABEL, prefilter_log
+    from pipeline.guardrail_prefilter import (
+        ID_TO_LABEL,
+        LABEL_TO_ID,
+        build_classifier_text,
+        prefilter_log,
+    )
     from pipeline.observability import (
         EVENTS_PROCESSED,
         GUARDRAIL_FLAGS,
@@ -38,7 +43,12 @@ try:
         start_metrics_server,
     )
 except ImportError:
-    from guardrail_prefilter import ID_TO_LABEL, prefilter_log
+    from guardrail_prefilter import (
+        ID_TO_LABEL,
+        LABEL_TO_ID,
+        build_classifier_text,
+        prefilter_log,
+    )
     from observability import (
         EVENTS_PROCESSED,
         GUARDRAIL_FLAGS,
@@ -64,6 +74,8 @@ GUARDRAIL_THRESHOLD = float(os.getenv("GUARDRAIL_THRESHOLD", "0.55"))
 BATCH_SIZE = int(os.getenv("GUARDRAIL_BATCH_SIZE", "16"))
 BATCH_MAX_WAIT_SEC = float(os.getenv("GUARDRAIL_BATCH_WAIT_MS", "20")) / 1000.0
 MAX_LENGTH = int(os.getenv("GUARDRAIL_MAX_LENGTH", "128"))
+CHUNK_STRIDE = int(os.getenv("GUARDRAIL_CHUNK_STRIDE", "96"))
+MAX_CHUNKS = int(os.getenv("GUARDRAIL_MAX_CHUNKS", "4"))
 
 GUARDRAIL_EVENTS_TOPIC = "guardrail-events"
 REDIS_GUARDRAIL_CHANNEL = "sentinel:guardrails"
@@ -132,6 +144,68 @@ class GuardrailTokenizer:
             batch_ids[row_idx, :length] = ids[:length]
             batch_mask[row_idx, :length] = 1
 
+        return {"input_ids": batch_ids, "attention_mask": batch_mask}
+
+    def _encode_inner_ids(self, text: str) -> list[int]:
+        """Encode text into unpadded, untruncated inner token IDs (excluding [CLS]/[SEP])."""
+        if self._fast_tok is not None:
+            enc = self._fast_tok.encode(text, add_special_tokens=False)
+            return list(enc.ids)
+
+        if self._vocab is None:
+            raise RuntimeError("Tokenizer vocabulary not loaded")
+
+        unk_id = self._vocab.get("[UNK]", 100)
+        ids: list[int] = []
+        for word in _WORDPIECE_SPLIT_RE.findall(text.lower()):
+            ids.extend(self._wordpiece_tokenize(word, unk_id))
+        return ids
+
+    def encode_chunks(
+        self,
+        text: str,
+        *,
+        stride: int = CHUNK_STRIDE,
+        max_chunks: int = MAX_CHUNKS,
+    ) -> dict[str, np.ndarray]:
+        """
+        Split long text into overlapping windows of `max_length` tokens (with [CLS]/[SEP]).
+
+        Guarantees at least 1 chunk and caps at `max_chunks` for bounded CPU latency.
+        """
+        if self._fast_tok is not None:
+            cls_id = self._fast_tok.token_to_id("[CLS]")
+            sep_id = self._fast_tok.token_to_id("[SEP]")
+            pad_id = self._fast_tok.token_to_id("[PAD]")
+            cls_id = 101 if cls_id is None else cls_id
+            sep_id = 102 if sep_id is None else sep_id
+            pad_id = 0 if pad_id is None else pad_id
+        else:
+            if self._vocab is None:
+                raise RuntimeError("Tokenizer vocabulary not loaded")
+            cls_id = self._vocab.get("[CLS]", 101)
+            sep_id = self._vocab.get("[SEP]", 102)
+            pad_id = self._vocab.get("[PAD]", 0)
+
+        inner_cap = max(self.max_length - 2, 1)
+        step = max(min(stride, inner_cap), 1)
+        raw_ids = self._encode_inner_ids(text)
+
+        windows: list[list[int]] = []
+        if not raw_ids:
+            windows.append([])
+        else:
+            for start in range(0, len(raw_ids), step):
+                windows.append(raw_ids[start : start + inner_cap])
+                if len(windows) >= max_chunks or start + inner_cap >= len(raw_ids):
+                    break
+
+        batch_ids = np.full((len(windows), self.max_length), pad_id, dtype=np.int64)
+        batch_mask = np.zeros((len(windows), self.max_length), dtype=np.int64)
+        for row_idx, piece in enumerate(windows):
+            seq = [cls_id, *piece, sep_id][: self.max_length]
+            batch_ids[row_idx, : len(seq)] = seq
+            batch_mask[row_idx, : len(seq)] = 1
         return {"input_ids": batch_ids, "attention_mask": batch_mask}
 
     def _wordpiece_tokenize(self, word: str, unk_id: int) -> list[int]:
@@ -212,24 +286,64 @@ def infer_guardrail_batch(
     session: Any,
     tokenizer: GuardrailTokenizer,
     texts: list[str],
+    *,
+    use_chunking: bool = True,
+    stride: int = CHUNK_STRIDE,
+    max_chunks: int = MAX_CHUNKS,
 ) -> list[tuple[str, float]]:
-    """Run batched INT8 DistilBERT ONNX inference and return `(label, confidence)` pairs."""
+    """
+    Run batched INT8 DistilBERT ONNX inference and return `(label, confidence)` pairs.
+
+    When `use_chunking=True`, long inputs are split into overlapping sliding windows
+    and aggregated by choosing the chunk with the highest non-normal anomaly probability.
+    """
     if not texts:
         return []
-    enc = tokenizer.encode_batch(texts)
+    if not use_chunking:
+        enc = tokenizer.encode_batch(texts)
+        logits = session.run(
+            None,
+            {
+                "input_ids": enc["input_ids"].astype(np.int64, copy=False),
+                "attention_mask": enc["attention_mask"].astype(np.int64, copy=False),
+            },
+        )[0]
+        probs = _softmax(np.asarray(logits, dtype=np.float32))
+        pred_ids = np.argmax(probs, axis=-1)
+        return [
+            (ID_TO_LABEL.get(int(pred_id), "normal"), float(probs[idx, int(pred_id)]))
+            for idx, pred_id in enumerate(pred_ids)
+        ]
+
+    chunk_ids_list: list[np.ndarray] = []
+    chunk_mask_list: list[np.ndarray] = []
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for text in texts:
+        chunk_enc = tokenizer.encode_chunks(text, stride=stride, max_chunks=max_chunks)
+        count = int(chunk_enc["input_ids"].shape[0])
+        chunk_ids_list.append(chunk_enc["input_ids"])
+        chunk_mask_list.append(chunk_enc["attention_mask"])
+        spans.append((cursor, cursor + count))
+        cursor += count
+
+    all_ids = np.concatenate(chunk_ids_list, axis=0).astype(np.int64, copy=False)
+    all_mask = np.concatenate(chunk_mask_list, axis=0).astype(np.int64, copy=False)
     logits = session.run(
         None,
-        {
-            "input_ids": enc["input_ids"].astype(np.int64, copy=False),
-            "attention_mask": enc["attention_mask"].astype(np.int64, copy=False),
-        },
+        {"input_ids": all_ids, "attention_mask": all_mask},
     )[0]
     probs = _softmax(np.asarray(logits, dtype=np.float32))
-    pred_ids = np.argmax(probs, axis=-1)
+    normal_id = LABEL_TO_ID["normal"]
+
     results: list[tuple[str, float]] = []
-    for idx, pred_id in enumerate(pred_ids):
-        label = ID_TO_LABEL.get(int(pred_id), "normal")
-        results.append((label, float(probs[idx, int(pred_id)])))
+    for start, end in spans:
+        item_probs = probs[start:end]
+        anom_scores = 1.0 - item_probs[:, normal_id]
+        best_chunk = int(np.argmax(anom_scores))
+        chosen = item_probs[best_chunk]
+        pred_id = int(np.argmax(chosen))
+        results.append((ID_TO_LABEL.get(pred_id, "normal"), float(chosen[pred_id])))
     return results
 
 
@@ -345,7 +459,7 @@ async def process_batch(
 ) -> list[dict[str, Any]]:
     """Run two-stage guardrail cascade on a batch of `(topic, record)` messages."""
     alerts: list[dict[str, Any]] = []
-    escalate_items: list[tuple[dict[str, Any], str]] = []
+    escalate_items: list[tuple[dict[str, Any], str, str]] = []
 
     for topic, record in batch:
         text = extract_guardrail_text(topic, record)
@@ -370,16 +484,16 @@ async def process_batch(
                 }
             )
         else:
-            escalate_items.append((record, text))
+            escalate_items.append((record, text, build_classifier_text(text) or text))
 
     if escalate_items and session is not None and tokenizer is not None:
-        texts = [text for _, text in escalate_items]
+        model_texts = [clf_text for _, _, clf_text in escalate_items]
         t0 = time.perf_counter()
-        preds = await asyncio.to_thread(infer_guardrail_batch, session, tokenizer, texts)
+        preds = await asyncio.to_thread(infer_guardrail_batch, session, tokenizer, model_texts)
         ONNX_INFERENCE_SECONDS.labels(model_version="distilbert_guardrail_int8").observe(
-            (time.perf_counter() - t0) / max(len(texts), 1)
+            (time.perf_counter() - t0) / max(len(model_texts), 1)
         )
-        for (record, text), (label, confidence) in zip(escalate_items, preds, strict=True):
+        for (record, orig_text, _), (label, confidence) in zip(escalate_items, preds, strict=True):
             if label != "normal" and confidence >= threshold:
                 alerts.append(
                     {
@@ -392,7 +506,7 @@ async def process_batch(
                         "stage": "distilbert_int8",
                         "reason": "distilbert_classification",
                         "model_version": "distilbert_guardrail_int8",
-                        "log_excerpt": text,
+                        "log_excerpt": orig_text,
                     }
                 )
 
