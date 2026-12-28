@@ -19,6 +19,7 @@ from api.observability import router as observability_router
 from api.routers import (
     ab_test,
     anomalies,
+    feedback,
     guardrails,
     healing,
     health,
@@ -91,4 +92,5 @@ app.include_router(incidents.router, prefix="/api/v1")
 app.include_router(healing.router, prefix="/api/v1")
 app.include_router(logs.router, prefix="/api/v1")
 app.include_router(ab_test.router, prefix="/api/v1")
+app.include_router(feedback.router, prefix="/api/v1")
 app.include_router(ws.router)

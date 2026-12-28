@@ -227,11 +227,42 @@ class CorrelationBuffer:
             guard_traces = {str(g["trace_id"]) for g in guardrails if g.get("trace_id")}
             shared_traces = anom_traces & guard_traces
             trace_id = next(iter(shared_traces), None)
-            if trace_id is None:
-                trace_id = next((str(e["trace_id"]) for e in reversed(all_events) if e.get("trace_id")), None)
 
-            top_guard = max(guardrails, key=lambda g: g["_score"])
-            top_anom = max(anomalies, key=lambda a: a["_score"])
+            scoped_anomalies = anomalies
+            scoped_guardrails = guardrails
+            excluded_background = 0
+
+            if shared_traces and trace_id is not None:
+                scoped_anomalies = [a for a in anomalies if str(a.get("trace_id") or "") == trace_id]
+                scoped_guardrails = [g for g in guardrails if str(g.get("trace_id") or "") == trace_id]
+                excluded_background = (len(anomalies) - len(scoped_anomalies)) + (
+                    len(guardrails) - len(scoped_guardrails)
+                )
+            else:
+                traced_guards = [g for g in guardrails if g.get("trace_id")]
+                if traced_guards:
+                    # Exclude unrelated untraced toxicity chatter from traced incidents
+                    kept_guards = [
+                        g
+                        for g in guardrails
+                        if g.get("trace_id")
+                        or str(g.get("label") or g.get("details", {}).get("label") or "") != "toxicity"
+                    ]
+                    if kept_guards:
+                        excluded_background = len(guardrails) - len(kept_guards)
+                        scoped_guardrails = kept_guards
+                trace_id = next(
+                    (
+                        str(e["trace_id"])
+                        for e in reversed([*scoped_anomalies, *scoped_guardrails])
+                        if e.get("trace_id")
+                    ),
+                    None,
+                )
+
+            scoped_all = [*scoped_anomalies, *scoped_guardrails]
+            top_guard = max(scoped_guardrails, key=lambda g: g["_score"])
+            top_anom = max(scoped_anomalies, key=lambda a: a["_score"])
             label = str(top_guard.get("label") or top_guard.get("details", {}).get("label") or "unknown")
             incident_kind, root_phrase = _GUARDRAIL_KIND_MAP.get(
                 label, ("correlated_anomaly", "Correlated metric and guardrail anomaly")
@@ -240,7 +271,7 @@ class CorrelationBuffer:
             peak_score = min(1.0, raw_peak + (0.1 if shared_traces else 0.0))
             severity = "P1" if (shared_traces or peak_score >= 0.85) else "P2"
 
-            detectors = sorted({str(e.get("model_version", "unknown")) for e in all_events})
+            detectors = sorted({str(e.get("model_version", "unknown")) for e in scoped_all})
             summary = (
                 f"{root_phrase} correlated with {top_anom.get('model_version', 'metric')} "
                 f"anomaly (score={top_anom['_score']:.2f})"
@@ -248,7 +279,7 @@ class CorrelationBuffer:
             if shared_traces:
                 summary += f" on trace_id={trace_id}"
 
-            tenant_id = next((str(e["tenant_id"]) for e in reversed(all_events) if e.get("tenant_id")), None)
+            tenant_id = next((str(e["tenant_id"]) for e in reversed(scoped_all) if e.get("tenant_id")), None)
             return {
                 "service_id": service_id,
                 "tenant_id": tenant_id,
@@ -258,14 +289,15 @@ class CorrelationBuffer:
                 "status": "open",
                 "summary": summary,
                 "peak_score": round(peak_score, 4),
-                "event_count": len(all_events),
-                "first_seen": min(e["_ts"] for e in all_events),
+                "event_count": len(scoped_all),
+                "first_seen": min(e["_ts"] for e in scoped_all),
                 "last_seen": ref_ts,
                 "evidence": {
                     "detectors": detectors,
-                    "metric_events": len(anomalies),
-                    "guardrail_events": len(guardrails),
+                    "metric_events": len(scoped_anomalies),
+                    "guardrail_events": len(scoped_guardrails),
                     "shared_trace_id": bool(shared_traces),
+                    "unmatched_background_excluded": excluded_background,
                     "top_guardrail_label": label,
                     "top_metric_model": str(top_anom.get("model_version", "unknown")),
                     "sample_excerpt": str(top_guard.get("details", {}).get("excerpt", ""))[:200],

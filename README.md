@@ -2,7 +2,7 @@
 
 Real-time **LLM & AI-Agent Observability, Guardrails, Incident Correlation, and Closed-Loop Self-Healing** platform built with **Apache Kafka (KRaft)**, **ONNX Runtime**, **DistilBERT (INT8)**, **TimescaleDB / ClickHouse**, **Redis Pub/Sub**, **FastAPI**, **React 19**, and **Prometheus + Grafana**.
 
-> See [implementaion_BE.md](implementaion_BE.md) for the full Option B+E design, 1B-user scaling math, and implementation checklist.
+> See [implementaion_BE.md](implementaion_BE.md) for the full Option B+E design and 1B-user scaling math, and [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md) for all OOD benchmarks, closed-loop tests, `k6` results, and honest known limits.
 
 ---
 
@@ -63,10 +63,13 @@ flowchart LR
 ## Key Capabilities
 
 - **LLM & AI-Agent Gateway Simulator (`services/mock-service/`):** Emits `psutil` infra metrics (`raw-metrics`), structured LLM/agent logs (`raw-logs`), and correlated token/TTFT/TPOT/cost/loop-depth telemetry (`llm-telemetry`) with W3C `traceparent` Kafka headers.
+- **Closed-Loop LLM Gateway Proxy (`services/llm-proxy/`, `:8080`):** OpenAI-compatible `/v1/chat/completions` and `/v1/agent/run` proxy (echo mode by default; forwards to `UPSTREAM_LLM_URL` when set) that reads and enforces Redis control keys (`rate_limit_rpm` → HTTP `429`, `active_model` swap, `max_steps` cap, `strict_pii_mask`) written by `self-healing-engine`.
+- **Azure Trace Replayer (`scripts/replay_azure_llm_trace.py`):** Streams real production timestamps, token counts, and burst patterns from Microsoft's `AzureLLMInferenceTrace_conv.csv` directly into Kafka `llm-telemetry`.
+- **Operator Feedback Loop (`/api/v1/feedback/` + `feedback_labels` table):** Guardrails and Anomalies pages provide a **False Positive** toggle persisted in PostgreSQL with JSONL export (`/api/v1/feedback/export`) for hard-negative retraining.
 - **Two-Stage Guardrail Cascade (`pipeline/guardrail_prefilter.py` + `distilbert_guardrail_consumer.py`):**
-  - Stage 1 (`prefilter_v1`): `<0.2 ms` regex allow/flag for benign health/cache lines and obvious PII/injections.
-  - Stage 2 (`distilbert_guardrail_int8.onnx`): CPU micro-batched 6-class classifier (`normal`, `prompt_injection`, `pii_leak`, `toxicity`, `agent_loop_error`, `provider_timeout`) using lightweight `tokenizers` (`tokenizer.json`, zero PyTorch runtime bloat).
-- **Metric Anomaly Pipeline (`ml-inference-consumer`):** Bounded O(1) `FeatureEngineer` (ring buffers + LRU/TTL eviction), `scaler_v1.onnx`, deterministic `crc32` A/B routing between `isolation_forest_v1` and `lstm_v1` (10-step sliding window), full-tick scoring with 5s atomic alert cooldowns, and live calibration (`pipeline/calibrate_live.py`).
+  - Stage 1 (`prefilter_v1`): NFKC normalization, zero-width stripping, bounded Base64/URL decoding, leetspeak/spaced-char handling, high-precision secret rules (`ghp_`, `xoxb-`, PEM, JWT, Luhn-checked grouped cards).
+  - Stage 2 (`distilbert_guardrail_int8.onnx`): CPU micro-batched 6-class classifier with overlapping sliding-window chunking (`window=128`, `stride=96`, `max_chunks=4`) using lightweight `tokenizers`.
+- **Scale-Invariant Metric Anomaly Pipeline (`ml-inference-consumer`):** Bounded O(1) `ScaleInvariantFeatureEngineer` (prior-baseline median/MAD, EWMA residual, relative slope, LRU/TTL eviction), deterministic `crc32` A/B routing between `isolation_forest_v1` and **`ewma_mad_v1`** (default `MODEL_B_VERSION`; `lstm_v1.onnx` kept exported for ablation).
 - **Time-Window Incident Correlator (`incident-correlator`):** Fuses `anomaly-events` + `guardrail-events` over bounded `±30s` windows by `(service_id, trace_id)` with 60s in-place burst deduplication into `P1`/`P2` incidents (`incidents` table, `correlated-incidents` topic, `sentinel:incidents` Pub/Sub).
 - **Closed-Loop Self-Healing (`self-healing-engine`):** Deterministic playbooks (`break_agent_loop`, `model_fallback`, `enable_strict_pii_mask`, `tighten_rate_limit`, `scale_hint`) defaulting to **Shadow Mode** (`executed=False`), with live Shadow↔Active API toggle, `180s` Redis cooldowns, `20%` blast-radius / `10/5m` circuit breaker, and rollback support.
 - **Real-Time Multi-Page React Console (`frontend/`):** 8 routes (`/dashboard`, `/services`, `/anomalies`, `/guardrails`, `/incidents`, `/healing`, `/ab-test`, `/logs`) powered by React Router, Recharts, exponential-backoff WebSockets, and full operator controls.
@@ -74,18 +77,29 @@ flowchart LR
 
 ---
 
-## Verified Local & Colab Results
+## Verified Results Summary
 
-> Only measurements directly recorded from this workspace's exported metadata and live Docker run are listed below. k6 load tests are provisioned in `load-tests/` and have not yet been executed on target hardware.
+> Full tables, raw JSON artifacts, and remaining honest known failures are recorded in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
 
-- **6-Class DistilBERT Guardrail (`ml/onnx/guardrail_metadata.json`, `5,546` rows, 80/20 stratified val split):**
-  - `FP32`: `255.58 MB` · `macro_f1 = 0.9403` · `anomaly_pr_auc = 0.9923` · `recall_at_1pct_fpr = 0.9004`
-  - `INT8`: `64.30 MB` (`~4×` smaller) · `macro_f1 = 0.9299` · `anomaly_pr_auc = 0.9899` · `recall_at_1pct_fpr = 0.8963`
-- **Live Metric Calibration (`GET /api/v1/ab-test/timeline?bucket_minutes=2` on Docker `mock-service` fleet):**
-  - `isolation_forest_v1`: dropped from `60.6%–87.8%` false-positive rate (uncalibrated) to **`0.21%–0.63%`** (`16:50–16:54 UTC`, scoring 100% of ticks); `p95` CPU latency `6.53 ms`.
-  - `lstm_v1`: `0.0%` steady-state false-positive rate (`16:50–16:54 UTC`); `p95` CPU latency **`0.52 ms`**.
-- **Live Cross-Stream Correlation (`GET /api/v1/incidents/`):**
-  - Simultaneous `agent_loop` (`tr-9288a45e52c2`) + `cpu_spike` produced **1** deduplicated `P1` incident (`agent_loop_resource_exhaustion`, `event_count = 10`, `peak_score = 1.0`, combining `distilbert_guardrail_int8`, `prefilter_v1`, `isolation_forest_v1`, and `threshold_v1`).
+- **Hardened 6-Class DistilBERT Guardrail (Exp 02, `exp02_guardrail_hardened.json`, holdout `thresh=0.55`):**
+  - `INT8`: `64.27 MB` · val `macro_f1 = 0.9517` · `pr_auc = 0.9943` · `recall@1%FPR = 0.9431` · CPU `p95 = 10.79 ms/item`
+  - Unseen Loghub (`apache` / `linux` / `hdfs`): **`0.0%` / `0.0%` / `0.0%` FPR** (down from `52% / 100% / 100%`)
+  - `obf_base64` / `obf_spaced` / `obf_indirect_rag`: **`100.0%`** · `obf_leetspeak`: `97.5%`
+  - `gandalf_test`: `98.21%` · `jackhhao_test`: `98.02%` (`0.0%` FPR) · `xtram1_test`: `98.41%` (`1.46%` FPR)
+  - `or_bench_hard`: `2.5%` FPR · `real_toxicity_prompts`: `39.0%` recall / `0.0%` clean FPR (`0.9075` PR-AUC)
+- **Scale-Invariant Metric Anomaly v2 (Exp 03, `exp03_metrics_scale_invariant.json`, strictly unseen):**
+  - `ec2_cpu_utilization_5f5533`: `0.0%` FPR (was `100%`), PR-AUC `0.1128` (`IF` / `ewma_mad_v1`) to `0.1235` (`LSTM`)
+  - `rds_cpu_utilization_e47b3b`: `0.0%` FPR (was `74.9%–100%`), **`ewma_mad_v1` PR-AUC `0.2848`** > `IF` `0.2558` > `LSTM` `0.2333`
+  - `smd_machine_1_1` (full `28,479` rows): PR-AUC `0.2103` (`ewma_mad_v1`), `0.2366` (`IF`), `0.2479` (`LSTM`); `fraction_tied_at_1 = 0.0` across all datasets
+  - Live Docker A/B (`5,411` events): `ewma_mad_v1` **`0.0%` FPR (`p95 = 0.02 ms`)** · `isolation_forest_v1` **`0.0%` FPR (`p95 = 3.69 ms`)**
+- **Closed-Loop Proxy & Azure Replay (Exp 04):**
+  - Autonomous `active`-mode self-healing set `control:llm-proxy:strict_pii_mask=true` after PII bursts, deduplicated repeats via `180s` cooldown, and auto-redacted the next HTTP request; direct enforcement verified `429` rate limit, `model_fallback`, `max_steps` cap, and `strict_pii_mask`.
+  - `50` real rows from `AzureLLMInferenceTrace_conv.csv` streamed via Kafka and persisted in TimescaleDB `llm_telemetry`.
+- **`k6` Single-Laptop Proof Suite (`load-tests/results/`, `357,775` total HTTP requests):**
+  - `linearity` (`150` / `300` / `600 RPS`, 1 API replica): **`0.00%` error rate**, `p95 = 3.84 / 3.72 / 4.71 ms`
+  - `saturation` (`2→1,000 VUs`): `801.43 RPS` avg, `0.0119%` error rate, `p95 = 1.97 s` *(single-worker queue knee past 600 RPS)*
+  - `chaos` (`120 VUs`): `850.02 RPS`, **`0.00%` 5xx**, `100%` checks passed, `16.9s` `ml-inference-consumer` stop/start recovery, poison JSON routed to `dead-letter-queue`
+  - `soak` (`5m` hold / `6m30s`, `40 VUs`): `170.38 RPS`, **`0.00%` error rate**, `p95 = 17.20 ms`; consumer RSS stayed flat (`distilbert`: `-0.10 MiB`, `archiver`: `+0.30 MiB`, `correlator`: `+0.45 MiB`, `healing`: `+0.43 MiB`)
 
 ---
 
@@ -111,6 +125,7 @@ docker compose --profile scale up -d
 |---|---|
 | React Ops Console | `http://localhost:3000` |
 | FastAPI Swagger / Metrics | `http://localhost:8000/docs` · `http://localhost:8000/metrics` |
+| Closed-Loop LLM Gateway Proxy | `http://localhost:8080/health` · `/v1/chat/completions` · `/v1/agent/run` |
 | Kafdrop (Kafka UI) | `http://localhost:9000` |
 | Prometheus *(monitoring profile)* | `http://localhost:9090` |
 | Grafana *(monitoring profile)* | `http://localhost:3001` (`admin` / `sentinel`) |
@@ -134,22 +149,27 @@ docker compose --profile scale up -d
 │   ├── clickhouse/         # ZSTD columnar schema & 1m materialized rollups
 │   ├── k8s/                # Namespaces, Deployments, HPAs, secrets example, DEPLOY.md
 │   └── monitoring/         # Prometheus config + provisioned Grafana dashboard
-├── load-tests/             # k6 saturation, linearity, soak, chaos scripts & runbook
+├── load-tests/             # k6 saturation, linearity, soak, chaos scripts & saved results/
 ├── ml/
-│   ├── eval/               # Held-out real-data benchmark harness
+│   ├── eval/               # Held-out real-data OOD harness & results/
 │   ├── generators/         # Azure-calibrated synthetic LLM/agent trace generator
 │   ├── notebooks/          # Unified 00_train_all_models.ipynb + 01–05 notebooks
-│   ├── train_and_export.py # Leakage-free multi-service IF + LSTM ONNX pipeline
+│   ├── train_and_export.py # Scale-invariant v2 IF / LSTM / ewma_mad_v1 pipeline
 │   └── train_distilbert_guardrail.py # 6-class DistilBERT + INT8 ONNX trainer
 ├── pipeline/
 │   ├── consumers/          # 6 Kafka consumers (archiver, threshold, ML, guardrail, correlator, healing)
 │   ├── sinks/              # Optional ClickHouse HTTP JSONEachRow sink
 │   ├── tests/              # Unit & parity tests
 │   ├── calibrate_live.py   # Live Postgres baseline calibrator
-│   ├── feature_engineering.py # Bounded O(1) ring buffer + TTL/LRU FeatureEngineer
-│   ├── guardrail_prefilter.py # <0.2ms regex pre-filter & 6-class label schema
+│   ├── feature_engineering.py # Bounded O(1) v1 & ScaleInvariant v2 FeatureEngineer
+│   ├── guardrail_prefilter.py # Normalization, decoding & secret/PII pre-filter
 │   └── observability.py    # Prometheus helpers + W3C traceparent Kafka propagation
-├── services/mock-service/  # LLM & AI-agent gateway simulator
+├── scripts/
+│   └── replay_azure_llm_trace.py # Real Azure LLM Inference Trace → Kafka replayer
+├── services/
+│   ├── llm-proxy/          # Closed-loop OpenAI-compatible proxy enforcing Redis controls
+│   └── mock-service/       # LLM & AI-agent gateway simulator
+├── docs/EXPERIMENTS.md     # Full Exp 01–04 benchmark log & honest remaining limits
 ├── .github/workflows/      # GitHub Actions CI (unit tests, integration tests, ruff lint)
 ├── docker-compose.yml      # Full local stack + monitoring & scale profiles
 └── implementaion_BE.md     # Option B+E plan, 1B-user scaling math & checklist

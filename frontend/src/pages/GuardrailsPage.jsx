@@ -13,22 +13,25 @@ const LABELS = [
 export default function GuardrailsPage() {
   const [rows, setRows] = useState([]);
   const [stats, setStats] = useState([]);
+  const [fpIds, setFpIds] = useState(new Set());
   const [labelFilter, setLabelFilter] = useState('');
   const [unackedOnly, setUnackedOnly] = useState(false);
   const [error, setError] = useState('');
 
   const load = useCallback(async () => {
     try {
-      const [listData, statsData] = await Promise.all([
+      const [listData, statsData, fbData] = await Promise.all([
         api.listGuardrails({
           limit: 100,
           label: labelFilter,
           unacked_only: unackedOnly ? 'true' : '',
         }),
         api.getGuardrailStats(),
+        api.listFeedback({ event_type: 'guardrail', limit: 500 }).catch(() => []),
       ]);
       setRows(listData);
       setStats(statsData);
+      setFpIds(new Set(fbData.filter((f) => f.is_false_positive).map((f) => f.event_id)));
       setError('');
     } catch (err) {
       setError(err.message);
@@ -43,6 +46,22 @@ export default function GuardrailsPage() {
   const handleAck = async (id) => {
     try {
       await api.acknowledgeGuardrail(id);
+      await load();
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  const handleToggleFP = async (row) => {
+    const nextValue = !fpIds.has(row.id);
+    try {
+      await api.submitFeedback({
+        event_type: 'guardrail',
+        event_id: row.id,
+        service_id: row.service_id,
+        predicted_label: row.label,
+        is_false_positive: nextValue,
+      });
       await load();
     } catch (err) {
       setError(err.message);
@@ -117,13 +136,22 @@ export default function GuardrailsPage() {
                 <td className="mono">{r.service_id}</td>
                 <td className="small-cell">{r.log_excerpt}</td>
                 <td>
-                  {r.acknowledged ? (
-                    <span className="pill pill-green">Acked</span>
-                  ) : (
-                    <button className="btn btn-sm" onClick={() => handleAck(r.id)}>
-                      Acknowledge
+                  <div className="btn-row">
+                    {r.acknowledged ? (
+                      <span className="pill pill-green">Acked</span>
+                    ) : (
+                      <button className="btn btn-sm" onClick={() => handleAck(r.id)}>
+                        Acknowledge
+                      </button>
+                    )}
+                    <button
+                      className={`btn btn-sm ${fpIds.has(r.id) ? 'btn-danger' : ''}`}
+                      onClick={() => handleToggleFP(r)}
+                      title="Save operator label for hard-negative retraining"
+                    >
+                      {fpIds.has(r.id) ? 'FP Marked' : 'False Positive'}
                     </button>
-                  )}
+                  </div>
                 </td>
               </tr>
             ))}

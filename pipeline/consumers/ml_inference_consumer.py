@@ -24,14 +24,22 @@ import redis.asyncio as aioredis
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 try:
-    from pipeline.feature_engineering import FeatureEngineer
+    from pipeline.feature_engineering import (
+        FeatureEngineer,
+        ScaleInvariantFeatureEngineer,
+        ewma_mad_score,
+    )
     from pipeline.observability import (
         EVENTS_PROCESSED,
         ONNX_INFERENCE_SECONDS,
         start_metrics_server,
     )
 except ImportError:
-    from feature_engineering import FeatureEngineer
+    from feature_engineering import (
+        FeatureEngineer,
+        ScaleInvariantFeatureEngineer,
+        ewma_mad_score,
+    )
     from observability import (
         EVENTS_PROCESSED,
         ONNX_INFERENCE_SECONDS,
@@ -202,10 +210,17 @@ async def run() -> None:
     start_metrics_server(default_port=9102)
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=5)
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
-    feature_engineer = FeatureEngineer(window_seconds=60)
+    metadata = load_model_metadata(MODEL_DIR)
+    feature_version = str(metadata.get("feature_version", "v1"))
+    win_sec = int(metadata.get("window_seconds", 120 if feature_version == "v2" else 60))
+    ewma_scale = float(metadata.get("ewma_mad_scale", 4.0))
+    feature_engineer = (
+        ScaleInvariantFeatureEngineer(window_seconds=win_sec)
+        if feature_version == "v2"
+        else FeatureEngineer(window_seconds=win_sec)
+    )
     seq_buffers: dict[str, deque[np.ndarray]] = {}
 
-    metadata = load_model_metadata(MODEL_DIR)
     mse_scale = float(metadata.get("lstm_mse_scale", LSTM_MSE_SCALE))
     if_offset = float(metadata.get("if_decision_offset", 0.0))
     if_scale = float(metadata.get("if_decision_scale", 10.0))
@@ -215,7 +230,8 @@ async def run() -> None:
         else 0.0
     )
     logger.info(
-        f"Calibration loaded: lstm_mse_scale={mse_scale} "
+        f"Calibration loaded (feature_version={feature_version}, window={win_sec}s): "
+        f"ewma_scale={ewma_scale} lstm_mse_scale={mse_scale} "
         f"if_offset={if_offset} if_scale={if_scale} if_bias={if_bias:.3f}"
     )
     scaler_session = load_onnx_session(MODEL_DIR / "scaler_v1.onnx")
@@ -264,29 +280,33 @@ async def run() -> None:
             seq_buf = _get_seq_buffer(seq_buffers, service_id)
 
             model_variant = ab_route(service_id)
-            session = model_a if model_variant == "model_a" else model_b
             model_version = (
                 os.getenv("MODEL_A_VERSION", "isolation_forest_v1")
                 if model_variant == "model_a"
                 else os.getenv("MODEL_B_VERSION", "lstm_v1")
             )
 
-            if session is None:
-                continue
-
-            inference = run_inference(
-                session,
-                features,
-                seq_buf,
-                scaler_session=scaler_session,
-                mse_scale=mse_scale,
-                if_offset=if_offset,
-                if_scale=if_scale,
-                if_bias=if_bias,
-            )
-            if inference is None:
-                continue
-            score, latency_ms = inference
+            if model_version == "ewma_mad_v1" and feature_version == "v2":
+                t0 = time.perf_counter()
+                score = ewma_mad_score(fv, scale=ewma_scale)
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+            else:
+                session = model_a if model_variant == "model_a" else model_b
+                if session is None:
+                    continue
+                inference = run_inference(
+                    session,
+                    features,
+                    seq_buf,
+                    scaler_session=scaler_session,
+                    mse_scale=mse_scale,
+                    if_offset=if_offset,
+                    if_scale=if_scale,
+                    if_bias=if_bias,
+                )
+                if inference is None:
+                    continue
+                score, latency_ms = inference
             EVENTS_PROCESSED.labels(consumer="ml_inference", topic="raw-metrics").inc()
             ONNX_INFERENCE_SECONDS.labels(model_version=model_version).observe(latency_ms / 1000.0)
 
@@ -294,11 +314,20 @@ async def run() -> None:
 
             is_anomaly = score >= ANOMALY_THRESHOLD
             ts = datetime.fromtimestamp(metric["timestamp"], tz=UTC)
-            details = {
-                "cpu_z_score": fv.cpu_z_score,
-                "memory_trend_slope": fv.memory_trend_slope,
-                "memory_delta_mb": fv.memory_delta_mb,
-            }
+            details = (
+                {
+                    "cpu_robust_z": round(fv.cpu_robust_z, 4),
+                    "cpu_ewma_residual": round(fv.cpu_ewma_residual, 4),
+                    "mem_rel_slope": round(fv.mem_rel_slope, 4),
+                    "feature_version": "v2",
+                }
+                if feature_version == "v2"
+                else {
+                    "cpu_z_score": fv.cpu_z_score,
+                    "memory_trend_slope": fv.memory_trend_slope,
+                    "memory_delta_mb": fv.memory_delta_mb,
+                }
+            )
             should_alert = False
             if is_anomaly:
                 cooldown_key = f"alert_cooldown:{service_id}:{model_version}"

@@ -156,12 +156,14 @@ body {
   padding: 2rem;
   max-width: 1400px;
   width: 100%;
+  min-width: 0;
 }
 
 .page {
   display: flex;
   flex-direction: column;
   gap: 1.5rem;
+  min-width: 0;
 }
 
 .page-header {
@@ -185,6 +187,7 @@ body {
   padding: 1.25rem;
   backdrop-filter: blur(10px);
   overflow-x: auto;
+  min-width: 0;
 }
 
 .panel-header {
@@ -443,6 +446,10 @@ body {
   .sidebar {
     position: static;
     height: auto;
+    min-width: 0;
+  }
+  .content {
+    padding: 1rem;
   }
   .nav-list {
     flex-direction: row;

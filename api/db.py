@@ -254,6 +254,24 @@ async def create_tables(pool: asyncpg.Pool) -> None:
                 inference_latency_ms  FLOAT       NOT NULL,
                 timestamp             TIMESTAMPTZ DEFAULT NOW()
             );
+
+            CREATE INDEX IF NOT EXISTS idx_model_ab_version_ts
+                ON model_ab_results (model_version, timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS feedback_labels (
+                id                BIGSERIAL    PRIMARY KEY,
+                event_type        VARCHAR(32)  NOT NULL,
+                event_id          BIGINT       NOT NULL,
+                service_id        VARCHAR(64)  NOT NULL,
+                predicted_label   VARCHAR(64)  NOT NULL,
+                is_false_positive BOOLEAN      NOT NULL DEFAULT TRUE,
+                notes             TEXT,
+                created_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+                UNIQUE (event_type, event_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_feedback_type_ts
+                ON feedback_labels (event_type, created_at DESC);
         """)
 
     await _enable_timescaledb(pool)

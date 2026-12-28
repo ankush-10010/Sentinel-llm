@@ -43,7 +43,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 try:
-    from pipeline.feature_engineering import FeatureEngineer
+    from pipeline.feature_engineering import (
+        FeatureEngineer,
+        ScaleInvariantFeatureEngineer,
+        ewma_mad_score,
+    )
     from pipeline.guardrail_prefilter import (
         GUARDRAIL_LABELS,
         ID_TO_LABEL,
@@ -53,7 +57,11 @@ try:
         prefilter_log,
     )
 except ImportError:
-    from feature_engineering import FeatureEngineer  # type: ignore[no-redef]
+    from feature_engineering import (  # type: ignore[no-redef]
+        FeatureEngineer,
+        ScaleInvariantFeatureEngineer,
+        ewma_mad_score,
+    )
     from guardrail_prefilter import (  # type: ignore[no-redef]
         GUARDRAIL_LABELS,
         ID_TO_LABEL,
@@ -621,13 +629,22 @@ def run_guardrail_ood(
     return suite_reports
 
 
-def _extract_features(records: list[dict[str, Any]]) -> np.ndarray:
+def _extract_features(
+    records: list[dict[str, Any]],
+    *,
+    feature_version: str = "v1",
+    window_seconds: int = 120,
+) -> tuple[np.ndarray, list[Any]]:
+    if feature_version == "v2":
+        eng_v2 = ScaleInvariantFeatureEngineer(
+            window_seconds=window_seconds, max_services=64, ttl_seconds=10_000_000.0
+        )
+        fvs = [eng_v2.update(rec) for rec in records]
+        return np.asarray([fv.to_numpy()[0] for fv in fvs], dtype=np.float32), fvs
+
     eng = FeatureEngineer(max_services=64, ttl_seconds=10_000_000.0)
-    rows = []
-    for rec in records:
-        fv = eng.update(rec)
-        rows.append(fv.to_numpy()[0])
-    return np.asarray(rows, dtype=np.float32)
+    fvs_v1 = [eng.update(rec) for rec in records]
+    return np.asarray([fv.to_numpy()[0] for fv in fvs_v1], dtype=np.float32), fvs_v1
 
 
 def _metric_stats(scores: np.ndarray, y: np.ndarray) -> dict[str, float]:
@@ -678,7 +695,12 @@ def _score_metric_dataset(
         else 0.0
     )
 
-    x_raw = _extract_features(records)
+    feature_version = str(metadata.get("feature_version", "v1"))
+    window_seconds = int(metadata.get("window_seconds", 120 if feature_version == "v2" else 60))
+    ewma_scale = float(metadata.get("ewma_mad_scale", 4.0))
+    x_raw, fvs = _extract_features(
+        records, feature_version=feature_version, window_seconds=window_seconds
+    )
     x_scaled = np.asarray(
         scaler_sess.run(None, {scaler_sess.get_inputs()[0].name: x_raw})[0],
         dtype=np.float32,
@@ -699,13 +721,18 @@ def _score_metric_dataset(
     mse = np.mean((recon - seqs) ** 2, axis=(1, 2))
     lstm_scores = np.clip(1.0 - np.exp(-mse / max(mse_scale, 1e-6)), 0.0, 1.0)
 
-    return {
+    out: dict[str, Any] = {
         "dataset": name,
+        "feature_version": feature_version,
         "rows": len(labels),
         "anomaly_rate": round(float(np.mean(labels)), 4),
         "isolation_forest": _metric_stats(if_scores, labels),
         "lstm": _metric_stats(lstm_scores, y_seq),
     }
+    if feature_version == "v2":
+        ewma_scores = np.array([ewma_mad_score(fv, scale=ewma_scale) for fv in fvs], dtype=np.float32)
+        out["ewma_mad_v1"] = _metric_stats(ewma_scores, labels)
+    return out
 
 
 def run_metric_ood(model_dir: Path) -> dict[str, Any]:
@@ -769,7 +796,7 @@ def run_metric_ood(model_dir: Path) -> dict[str, Any]:
                 "timestamp": float(1_700_000_000 + i),
                 "cpu_percent": float(np.clip(mat[i, 0] * 100.0, 0.0, 100.0)),
                 "memory_percent": float(np.clip(mat[i, 5] * 100.0, 0.0, 100.0)),
-                "memory_mb": float(np.clip(mat[i, 5] * 100.0, 0.0, 1000.0)),
+                "memory_mb": float(np.clip(mat[i, 5] * 1000.0, 10.0, 8192.0)),
             }
             for i in range(n)
         ]

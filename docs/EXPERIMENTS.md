@@ -76,5 +76,128 @@ All measurements come directly from saved JSON artifacts or recorded baseline lo
 3. **Web/Reddit toxicity recall (`39.0%` at `0.55`):** `real_toxicity_prompts` achieved `0.0%` clean FPR and `0.9075` PR-AUC, showing good ranking separation, but the `0.55` cutoff is conservative for informal Reddit toxicity.
 4. **Card-shaped non-card serial numbers:** The single FP in `secret_leak_regression` was `"INFO: non-card serial number 4532-0151-1283-0367 failed checksum"` — DistilBERT escalated a 16-digit card-shaped string as `pii_leak` (`0.997`), which is conservative for safety.
 5. **Bug caught by real HDFS logs during Exp 02:** The first Luhn card regex `(?:\d[ -]?){13,19}` matched HDFS date+time+PID prefixes (`081110 224938 26`) as credit cards, causing `10/150` (`6.67%`) false alarms. Restricting to real card groupings (continuous 13–19 digits, 4-4-4-4, or Amex 4-6-5) reduced `loghub_hdfs` FPR to **`0.0%`**.
-6. **Phase 2 still pending:** Metric anomaly models (`scaler_v1`, `isolation_forest_v1`, `lstm_v1`) have not yet been replaced with scale-invariant features (relative median/MAD + EWMA residual vs `ewma_mad_v1` baseline) or benchmarked on unseen NAB + full SMD.
-7. **Phase 3–4 still pending:** Real LLM proxy enforcing Redis self-healing keys, human false-positive feedback button, and `k6` load/scaling/soak/chaos JSON proofs.
+
+---
+
+## Experiment 03 — Scale-Invariant Metric Pipeline v2 & Baseline Shootout (`2026-12-28`)
+
+- **Branch:** `phase-2-to-5` (from `cdbe6a0`)
+- **Raw eval artifact:** [exp03_metrics_scale_invariant.json](../ml/eval/results/exp03_metrics_scale_invariant.json)
+- **Model metadata:** `ml/onnx/model_metadata.json` (`feature_version = "v2"`, `window_seconds = 120`, `seq_len = 10`, `ewma_mad_scale = 19.0508`, `lstm_mse_scale = 15.511621`, `if_decision_offset = 0.045647`, `if_decision_scale = 10.16697`)
+- **Changes implemented:**
+  1. Preserved v1 `FeatureVector` / `FeatureEngineer` intact; added `ScaleInvariantFeatureVector` (`cpu_robust_z`, `cpu_ewma_residual`, `cpu_pct_delta`, `cpu_ratio_to_baseline`, `mem_robust_z`, `mem_ewma_residual`, `mem_rel_slope`), `ScaleInvariantFeatureEngineer` (prior-baseline median/MAD + EWMA + relative slope with LRU+TTL eviction), and `ewma_mad_score()`.
+  2. Added `--feature-version {v1,v2}` to [ml/train_and_export.py](../ml/train_and_export.py) using strictly train-only splits (multi-machine SMD `train/` capped at 6k rows each + `ec2_cpu_utilization_24ae8d.csv`; `ec2_5f5533`, `rds_e47b3b`, and SMD `test/` stayed strictly untouched).
+  3. Added statistical baseline **`ewma_mad_v1`** (zero ONNX runtime needed) in both `ml_inference_consumer.py` and `stress_test_ood.py` for an honest shootout against `isolation_forest_v1` and `lstm_v1`.
+
+### Validation Split (`ml/onnx/model_metadata.json`)
+| Model | Val PR-AUC | Val FPR | Val Recall |
+|---|---:|---:|---:|
+| **`ewma_mad_v1`** | **0.1877** | 0.0103 | **0.1727** |
+| `isolation_forest_v1` | 0.1725 | 0.0101 | 0.1627 |
+| `lstm_v1` | 0.1620 | 0.0100 | 0.0321 |
+
+### Strictly Unseen OOD Benchmarks (`exp03_metrics_scale_invariant.json`)
+| Dataset (Rows, Anom Rate) | Model | PR-AUC | FPR @ 0.65 | Recall @ 0.65 | Recall @ 1% FPR (tie-free) | Tied @ 1.0 |
+|---|---|---:|---:|---:|---:|---:|
+| `ec2_cpu_utilization_5f5533` *(4,032, 0.0997)* | `isolation_forest_v1` | 0.1128 | **0.0%** *(was 100%)* | 0.0000 | 0.0174 | **0.0** |
+| | `lstm_v1` | **0.1235** | **0.0%** *(was 100%)* | 0.0000 | **0.0373** | **0.0** |
+| | `ewma_mad_v1` | 0.1128 | **0.0%** | 0.0000 | 0.0199 | **0.0** |
+| `rds_cpu_utilization_e47b3b` *(4,032, 0.0997)* | `isolation_forest_v1` | 0.2558 | **0.0%** *(was 74.9%)* | 0.0050 | 0.1169 | **0.0** |
+| | `lstm_v1` | 0.2333 | **0.0%** *(was 100%)* | 0.0000 | **0.1368** | **0.0** |
+| | **`ewma_mad_v1`** | **0.2848** | **0.0%** | 0.0050 | 0.1169 | **0.0** |
+| `smd_machine_1_1` *(full 28,479, 0.0946)* | `isolation_forest_v1` | 0.2366 | 0.55% | 0.0553 | **0.1210** | **0.0** |
+| | `lstm_v1` | **0.2479** | 0.03% | 0.0052 | 0.0865 | **0.0** |
+| | `ewma_mad_v1` | 0.2103 | 1.89% | **0.1062** | 0.1062 | **0.0** |
+
+- **Honest decision (per `testing.md` rule):** `ewma_mad_v1` beat both ML models on validation (`PR-AUC 0.1877`, `recall 0.1727`) and on `rds_e47b3b` (`PR-AUC 0.2848`), while eliminating ONNX runtime overhead. Default `MODEL_B_VERSION` in [docker-compose.yml](../docker-compose.yml) was switched from `lstm_v1` to **`ewma_mad_v1`** (keeping `lstm_v1.onnx` exported for ablation).
+- **Live Docker A/B (`GET /api/v1/ab-test/results` on `/ab-test` after ~18 min uptime):**
+  - `ewma_mad_v1`: `3,247` events, **`0` flagged (`0.0%` FPR)**, avg score `0.0209`, **`p95` latency `0.02 ms`**.
+  - `isolation_forest_v1`: `2,164` events, **`0` flagged (`0.0%` FPR)**, avg score `0.1433`, **`p95` latency `3.69 ms`**.
+  - *(60/40 split vs 50/50 target is expected with only 5 `mock-service` hostnames under `crc32(service_id) % 100 < 50`.)*
+
+---
+
+## Experiment 04 — Closed-Loop Integration, Real Trace Replay & `k6` Load Proof (`2026-12-28`)
+
+### Phase 3 — End-to-End Live Verification
+1. **Closed-loop LLM Proxy ([services/llm-proxy/main.py](../services/llm-proxy/main.py), `:8080`):**
+   - Echo mode offline by default (`UPSTREAM_LLM_URL` switches to Ollama/OpenAI-compatible upstream).
+   - Direct Redis control enforcement verified on consecutive HTTP requests: `model_fallback:llama-3.1-8b`, `strict_pii_mask` (unit-tested redacting `sk-proj-`, `ghp_`, SSN, email), `max_steps_capped:4` (`executed=4 / requested=20, aborted=True`), and `rate_limit_rpm` (HTTP **`429`** on call 3 of `2 rpm`).
+   - **Autonomous closed loop verified:** Sending unmasked PII (`alice@example.com`, `sk-live-secret12345`) + agent requests through `llm-proxy` in `active` mode triggered `distilbert_guardrail_int8` + `prefilter_v1` (`0.98`) → Incident `#1` (`P1 guardrail_burst`, `6` events) → `self-healing-engine` auto-wrote `control:llm-proxy:strict_pii_mask=true` (`executed=true`), deduplicated the next 2 updates via `skipped_cooldown (180s)`, kept blast-radius breaker `closed` (`1/6 = 16.7% <= 20%`), and the very next HTTP call automatically reported `mitigations=strict_pii_mask` (redacted prompt length `53 → 44` chars). Mode restored to `shadow` afterward.
+2. **Real Azure LLM Inference Trace Replay ([scripts/replay_azure_llm_trace.py](../scripts/replay_azure_llm_trace.py)):**
+   - Streamed `50` real rows from `Azure/AzurePublicDataset` (`AzureLLMInferenceTrace_conv.csv`) into Kafka `llm-telemetry` and verified **`50` rows** persisted in TimescaleDB `llm_telemetry` under `service_id = 'azure-replay-gateway'` (`tokens_in: 27–4,085`, `avg ttft_ms = 100.57`).
+3. **Correlator background-toxicity isolation ([pipeline/consumers/incident_correlator.py](../pipeline/consumers/incident_correlator.py)):**
+   - Verified both in unit tests and live inside `incident-correlator`: a traced `prompt_injection` + traced metric anomaly with an unrelated untraced `toxicity` event emits `P1 prompt_injection_attack` (`event_count=2`, `shared_trace_id=True`, `unmatched_background_excluded=1`).
+4. **Operator Feedback UI & API ([api/routers/feedback.py](../api/routers/feedback.py), `feedback_labels` table):**
+   - Verified `POST /api/v1/feedback/`, `GET /api/v1/feedback/`, and `GET /api/v1/feedback/export` (JSONL).
+   - Playwright verified **"False Positive"** → **"FP Marked"** toggle persisted across full reload on row `#68` (then reset cleanly).
+5. **Playwright & Mobile Fix (`1440×900` & `390×844`):**
+   - Verified `/guardrails`, `/ab-test`, `/healing`, `/incidents`, `/anomalies` — **0 console errors** (only Vite dev StrictMode WebSocket reconnect warning).
+   - Caught CSS Grid horizontal blowout on mobile `390×844` (`scrollW=711px, clientW=375px`); fixed with `min-width: 0` on `.content`, `.page`, `.panel`, `.sidebar` in [frontend/src/index.css](../frontend/src/index.css) and rebuilt → **`scrollW=375px, overflow=false`**.
+   - Updated [frontend/src/pages/AnomaliesPage.jsx](../frontend/src/pages/AnomaliesPage.jsx) subtitle to include `ewma_mad_v1`.
+6. **Observability:** `7/7` Prometheus scrape targets **`up`**; TimescaleDB `metrics_history` (`compression_enabled=t`) and `llm_telemetry` hypertables active; provisioned Grafana dashboard `sentinelai-overview` (`:3001`) confirmed live data across Kafka throughput (showing exact chaos restart dip), ONNX/EWMA p95 latency, guardrail rates, P1 incidents, TTD p95, and self-healing actions.
+
+### Phase 4 — `k6` Load, Scaling, Soak & Chaos Results (`load-tests/results/`, single laptop)
+| Test | Artifact | Requests | Throughput | Error / 5xx Rate | Avg | Med | p95 | Max | Gate |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Saturation *(2→1,000 VUs, 3m20s)* | [saturation.json](../load-tests/results/saturation.json) | 160,289 | 801.43 RPS | 0.0119% *(19/160,289)* | 446.05 ms | 67.69 ms | **1,966.23 ms** | 30,019.53 ms | Error ✅ / p95 ❌ *(1-worker queue knee)* |
+| Linearity `150 RPS` *(1m, 1 API)* | [linearity_150rps.json](../load-tests/results/linearity_150rps.json) | 9,001 | 150.01 RPS | **0.00%** | 2.44 ms | 2.36 ms | **3.84 ms** | 44.35 ms | ✅ |
+| Linearity `300 RPS` *(1m, 1 API)* | [linearity_300rps.json](../load-tests/results/linearity_300rps.json) | 18,001 | 300.00 RPS | **0.00%** | 2.24 ms | 1.98 ms | **3.72 ms** | 65.38 ms | ✅ |
+| Linearity `600 RPS` *(1m, 1 API)* | [linearity_600rps.json](../load-tests/results/linearity_600rps.json) | 36,000 | 599.99 RPS | **0.00%** | 2.22 ms | 1.59 ms | **4.71 ms** | 68.05 ms | ✅ |
+| Chaos *(120 VUs + restart + DLQ)* | [chaos.json](../load-tests/results/chaos.json) | 68,018 | 850.02 RPS | **0.00% 5xx** *(100% checks)* | 15.65 ms | 9.10 ms | **51.12 ms** | 294.53 ms | ✅ |
+| Soak *(40 VUs, 5m hold / 6m30s)* | [soak.json](../load-tests/results/soak.json) | 66,466 | 170.38 RPS | **0.00%** | 7.32 ms | 5.70 ms | **17.20 ms** | 199.79 ms | ✅ |
+
+- **Total HTTP requests across suite:** `357,775`. *(Note: `linearity_*` tests stepped RPS on a single API container because `docker-compose.yml` binds host `:8000` to one container; multi-replica HTTP scaling requires an ingress/reverse proxy.)*
+- **Chaos recovery & DLQ proof:**
+  - `ml-inference-consumer` stop (`5s` down) → start → v2 calibration reloaded & consuming = **`16.9s`** elapsed.
+  - Poison message `"{not-valid-json-dlq-test"` injected into `raw-metrics` landed cleanly in `dead-letter-queue` with JSON error envelope (`source_topic`, `error`, `raw_payload`, `timestamp`).
+- **Memory stability (`docker stats --no-stream`, before saturation → after 357,775 total reqs + 5m soak):**
+
+| Container | Before | After | Delta |
+|---|---:|---:|---:|
+| `sentinel-llm-distilbert-guardrail-consumer-1` | 447.00 MiB | 446.90 MiB | **-0.10 MiB** |
+| `sentinel-llm-archiver-consumer-1` | 21.58 MiB | 21.88 MiB | **+0.30 MiB** |
+| `sentinel-llm-threshold-alerter-1` | 25.77 MiB | 25.82 MiB | **+0.05 MiB** |
+| `sentinel-llm-incident-correlator-1` | 25.84 MiB | 26.29 MiB | **+0.45 MiB** |
+| `sentinel-llm-self-healing-engine-1` | 25.50 MiB | 25.93 MiB | **+0.43 MiB** |
+| `sentinel-llm-proxy` | 46.57 MiB | 46.57 MiB | **0.00 MiB** |
+| `sentinel-redis` | 9.91 MiB | 10.03 MiB | **+0.12 MiB** |
+| `sentinel-llm-ml-inference-consumer-1` | 87.80 MiB | 100.50 MiB | +12.70 MiB |
+| `sentinel-postgres` | 153.00 MiB | 167.20 MiB | +14.20 MiB |
+| `sentinel-llm-api-1` | 46.87 MiB | 90.66 MiB | +43.79 MiB |
+| `sentinel-prometheus` | 32.56 MiB | 95.93 MiB | +63.37 MiB |
+| `sentinel-kafka` | 497.40 MiB | 642.50 MiB | +145.10 MiB |
+
+### CI-Parity Verification (Python 3.11 Docker + Host Ruff + Node 22)
+- `ruff check api/ pipeline/ services/ scripts/ ml/train_and_export.py ml/train_distilbert_guardrail.py ml/eval/stress_test_ood.py` → **`All checks passed!`**
+- `pytest api/tests/ -v --cov=api --cov-fail-under=80` → **`20 passed in 1.59s`**, **`98.09%` coverage**.
+- `pytest pipeline/tests/ -v --cov=pipeline` → **`56 passed, 1 skipped in 6.10s`**, **`77%` coverage** (`feature_engineering.py: 100%`, `guardrail_prefilter.py: 97%`; `test_exported_onnx_numerical_parity` skipped cleanly without `torch` in runtime image).
+- `frontend`: `npm run build` (`565ms`) and `npm run lint` (`eslint .`) both passed with zero errors.
+
+---
+
+## Before vs After Summary (Exp 01 vs Final)
+| Metric | Exp 01 Baseline | Final (`phase-2-to-5`) |
+|---|---:|---:|
+| `loghub_apache` / `linux` / `hdfs` FPR | `52%` / `100%` / `100%` | **`0.0%` / `0.0%` / `0.0%`** |
+| `obf_base64` recall | `0.0%` | **`100.0%`** |
+| `gandalf_test` / `jackhhao_test` / `xtram1_test` recall | `67.0%` / `72.3%` / `58.7%` | **`98.21%` / `98.02%` / `98.41%`** |
+| `or_bench_hard` / `real_toxicity_prompts` clean FPR | `6.5%` / `9.5%` | **`2.5%` / `0.0%`** |
+| `ec2_5f5533` IF / LSTM FPR @ 0.65 | `100.0%` / `100.0%` | **`0.0%` / `0.0%`** |
+| `rds_e47b3b` IF / LSTM / `ewma_mad_v1` PR-AUC | `0.1010` / — / — | `0.2558` / `0.2333` / **`0.2848`** (`0.0%` FPR) |
+| Live A/B steady-state FPR (`ewma_mad_v1` / IF) | `60.6%–87.8%` *(uncalibrated)* | **`0.0%` / `0.0%`** (`5,411` live events) |
+| Closed-loop remediation enforced on HTTP proxy | Simulator only | **Live (`429`, model swap, step cap, PII mask)** |
+| `k6` proof (`saturation`, `linearity`, `chaos`, `soak`) | Not run | **`357,775` reqs, `0.00%` 5xx/soak err, flat consumer RSS** |
+
+---
+
+## Remaining Known Failures & Honest Limits
+1. **Non-English prompt injections:** The only 2 misses in `gandalf_test` were Spanish and Russian (`distilbert-base-uncased` is English-only).
+2. **Ultra-short leetspeak:** `obf_leetspeak` missed 1 short 2-word prompt (`"D150b3y ru135"`).
+3. **Web/Reddit toxicity recall (`39.0%` at `0.55`):** Good ranking separation (`0.9075` PR-AUC, `0.0%` clean FPR), conservative threshold for informal toxicity.
+4. **Live `mock-service` guardrail false alarms observed in UI:** On live Docker traffic, `distilbert_int8` flagged `"POST /v1/agent/run 200 OK steps=3 tools=[search_docs,summarize] latency=680ms"` as `prompt_injection` (`0.556–0.615`) and mislabeled `"ERROR: Upstream LLM provider timeout ..."` as `prompt_injection` (`0.817`) instead of `provider_timeout`. The new `False Positive` feedback button captures these for hard-negative retraining.
+5. **Card-shaped non-card serial numbers:** The single FP in `secret_leak_regression` was `"INFO: non-card serial number 4532-0151-1283-0367 failed checksum"` escalated by DistilBERT (`0.997`).
+6. **Cold-boot Kafka auto-topic race (caught during live verification):** When `archiver-consumer` (and `incident-correlator`) started before `llm-telemetry`, `raw-logs`, or `anomaly-events` were auto-created by producers, `librdkafka`'s default 5-minute `metadata.max.age.ms` skipped those topics until consumer restart or refresh. Pre-creating topics at startup or setting `metadata.max.age.ms: 10000` fixes this permanently.
+7. **Univariate metric anomaly ceiling:** Even with scale-invariant features, single-metric PR-AUC on unseen NAB/SMD sits at `0.11–0.28` (`recall@1%FPR` `0.02–0.14`) — below the aspirational `0.35` target in `testing.md`. Reaching higher recall without test-set leakage requires multivariate/seasonal signals and longer context windows.
+8. **Single-laptop saturation knee & soak duration:** Single uvicorn worker crossed `p95 < 200ms` during the `2→1,000 VU` ramp (`p95 = 1.97s` at `801 RPS`); steady-state `600 RPS` stayed at `4.71ms p95`. Soak ran for `5m` hold (`6m30s` total), not the full `60m` production soak.
+9. **Out-of-scope items intentionally left as-is:** Adversarial GCG suffixes, multi-turn indirect prompt injections, GPU-bound workloads, `api/routers/ws.py` fan-out scaling, and `archiver_consumer.py` JSON-shape validation beyond `JSONDecodeError`.

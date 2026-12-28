@@ -1,7 +1,13 @@
 """Tests for feature engineering — pure unit tests, no I/O."""
 import numpy as np
 
-from pipeline.feature_engineering import FeatureEngineer, FeatureVector
+from pipeline.feature_engineering import (
+    FeatureEngineer,
+    FeatureVector,
+    ScaleInvariantFeatureEngineer,
+    ScaleInvariantFeatureVector,
+    ewma_mad_score,
+)
 
 
 def make_metric(service_id: str = "svc-01", cpu: float = 20.0, mem: float = 40.0) -> dict:
@@ -109,4 +115,42 @@ class TestFeatureEngineer:
 
         now[0] = 161.0
         eng.update(make_metric("svc-fresh"))
+        assert eng.active_service_count() == 1
+
+
+class TestScaleInvariantFeatureEngineer:
+    def test_identical_jump_matches_across_low_and_high_cpu_hosts(self):
+        low = ScaleInvariantFeatureEngineer(window_seconds=30)
+        high = ScaleInvariantFeatureEngineer(window_seconds=30)
+
+        for i in range(25):
+            low.update(make_metric("low-ctr", cpu=10.0, mem=50.0))
+            high.update(make_metric("high-ec2", cpu=60.0, mem=50.0))
+
+        fv_low = low.update(make_metric("low-ctr", cpu=25.0, mem=50.0))
+        fv_high = high.update(make_metric("high-ec2", cpu=75.0, mem=50.0))
+
+        assert fv_low.to_numpy().shape == (1, len(ScaleInvariantFeatureVector.feature_names()))
+        # Exact +15 CPU point jump above flat baseline gives identical robust z & EWMA residual
+        assert abs(fv_low.cpu_robust_z - fv_high.cpu_robust_z) < 1e-4
+        assert abs(fv_low.cpu_ewma_residual - fv_high.cpu_ewma_residual) < 1e-4
+        assert ewma_mad_score(fv_low) > 0.9
+        assert ewma_mad_score(fv_high) > 0.9
+
+        # Steady baseline stays low-risk on both hosts
+        steady_low = low.update(make_metric("low-ctr", cpu=10.0, mem=50.0))
+        steady_high = high.update(make_metric("high-ec2", cpu=60.0, mem=50.0))
+        assert abs(steady_low.cpu_robust_z) < 1e-4
+        assert abs(steady_high.cpu_robust_z) < 1e-4
+
+    def test_lru_and_ttl_eviction(self):
+        now = [10.0]
+        eng = ScaleInvariantFeatureEngineer(max_services=2, ttl_seconds=30.0, clock=lambda: now[0])
+        eng.update(make_metric("a"))
+        eng.update(make_metric("b"))
+        eng.update(make_metric("c"))
+        assert eng.active_service_count() == 2
+
+        now[0] = 50.0
+        eng.update(make_metric("fresh"))
         assert eng.active_service_count() == 1

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import io
 import json
 import math
 import sys
@@ -24,7 +25,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from pipeline.feature_engineering import FeatureEngineer, FeatureVector  # noqa: E402
+from pipeline.feature_engineering import (
+    FeatureEngineer,
+    FeatureVector,
+    ScaleInvariantFeatureEngineer,
+    ScaleInvariantFeatureVector,
+    ewma_mad_score,
+)
 
 NAB_CPU_URL = (
     "https://raw.githubusercontent.com/numenta/NAB/master/"
@@ -34,6 +41,11 @@ NAB_LABELS_URL = (
     "https://raw.githubusercontent.com/numenta/NAB/master/labels/combined_windows.json"
 )
 NAB_KEY = "realAWSCloudwatch/ec2_cpu_utilization_24ae8d.csv"
+SMD_TRAIN_BASE = (
+    "https://raw.githubusercontent.com/NetManAIOps/OmniAnomaly/"
+    "master/ServerMachineDataset/train/"
+)
+SMD_TRAIN_MACHINES = ("machine-1-1.txt", "machine-1-2.txt", "machine-2-1.txt")
 SEQ_LEN = 10
 ANOMALY_THRESHOLD = 0.65
 
@@ -113,13 +125,14 @@ def _split_chronological(
 
 def load_split_telemetry(
     use_remote: bool = True,
+    *,
+    feature_version: str = "v1",
 ) -> tuple[list[dict[str, Any]], np.ndarray, list[dict[str, Any]], np.ndarray]:
     """
-    Build leakage-free, distribution-matched train/val splits across varied
-    simulated service baselines + optional real NAB AWS CloudWatch CPU traces.
+    Build leakage-free train/val splits across synthetic service profiles +
+    NAB ec2_24ae8d (+ SMD train/ files when feature_version == 'v2').
 
-    Splits EACH source 70/30 independently so train and val share identical
-    memory/CPU resting distributions (avoiding cross-source scaler explosions).
+    NEVER loads test files (ec2_5f5533, rds_e47b3b, or SMD test/).
     """
     train_records: list[dict[str, Any]] = []
     train_labels_parts: list[np.ndarray] = []
@@ -187,6 +200,38 @@ def load_split_telemetry(
         except (OSError, ValueError) as exc:
             print(f"NAB download unavailable ({exc}); using synthetic telemetry only.")
 
+        if feature_version == "v2":
+            for fname in SMD_TRAIN_MACHINES:
+                try:
+                    req = urllib.request.Request(
+                        f"{SMD_TRAIN_BASE}{fname}",
+                        headers={"User-Agent": "SentinelAI-Trainer/1.0"},
+                    )
+                    with urllib.request.urlopen(req, timeout=25) as resp:
+                        raw_txt = resp.read().decode("utf-8", errors="replace")
+                    mat = np.loadtxt(io.StringIO(raw_txt), delimiter=",", dtype=np.float32)
+                    # Cap each train machine to 6000 rows for fast laptop HPO while covering shifts
+                    n = min(len(mat), 6000)
+                    smd_recs = [
+                        {
+                            "service_id": f"smd-train-{fname[:-4]}",
+                            "timestamp": float(1_700_000_000 + i),
+                            "cpu_percent": float(np.clip(mat[i, 0] * 100.0, 0.0, 100.0)),
+                            "memory_percent": float(np.clip(mat[i, 5] * 100.0, 0.0, 100.0)),
+                            "memory_mb": float(np.clip(mat[i, 5] * 1000.0, 10.0, 8192.0)),
+                        }
+                        for i in range(n)
+                    ]
+                    # SMD train/ splits contain normal baseline traffic only
+                    smd_lbls = np.zeros(n, dtype=np.int64)
+                    tr_r, tr_y, va_r, va_y = _split_chronological(smd_recs, smd_lbls, train_frac=0.7)
+                    train_records.extend(tr_r)
+                    train_labels_parts.append(tr_y)
+                    val_records.extend(va_r)
+                    val_labels_parts.append(va_y)
+                except (OSError, ValueError) as exc:
+                    print(f"SMD train file {fname} unavailable ({exc}); skipping.")
+
     return (
         train_records,
         np.concatenate(train_labels_parts),
@@ -206,11 +251,61 @@ def load_nab_telemetry(
 def build_feature_matrix(
     records: list[dict[str, Any]],
     window_seconds: int = 60,
+    *,
+    feature_version: str = "v1",
 ) -> np.ndarray:
-    """Compute exact production FeatureVector rows using shared FeatureEngineer."""
+    """Compute exact production feature rows using shared v1 or v2 FeatureEngineer."""
+    if feature_version == "v2":
+        eng_v2 = ScaleInvariantFeatureEngineer(
+            window_seconds=max(window_seconds, 120),
+            max_services=100,
+            ttl_seconds=1e9,
+        )
+        rows = [eng_v2.update(rec).to_numpy()[0] for rec in records]
+        return np.asarray(rows, dtype=np.float32)
+
     eng = FeatureEngineer(window_seconds=window_seconds, max_services=100, ttl_seconds=1e9)
     rows = [eng.update(rec).to_numpy()[0] for rec in records]
     return np.asarray(rows, dtype=np.float32)
+
+
+def _calibrate_ewma_mad_baseline(
+    records: list[dict[str, Any]],
+    labels: np.ndarray,
+    *,
+    window_seconds: int = 120,
+) -> tuple[float, dict[str, float]]:
+    """Calibrate non-ML EWMA+MAD baseline so normal p99 maps to ANOMALY_THRESHOLD."""
+    from sklearn.metrics import average_precision_score
+
+    eng = ScaleInvariantFeatureEngineer(window_seconds=window_seconds, max_services=100, ttl_seconds=1e9)
+    fvs = [eng.update(rec) for rec in records]
+    raw_peaks = np.array(
+        [
+            max(
+                abs(fv.cpu_robust_z),
+                abs(fv.cpu_ewma_residual),
+                abs(fv.mem_robust_z),
+                abs(fv.mem_ewma_residual),
+                abs(fv.mem_rel_slope) * 40.0,
+            )
+            for fv in fvs
+        ],
+        dtype=np.float64,
+    )
+    normal_peaks = raw_peaks[labels == 0]
+    p99_peak = float(np.percentile(normal_peaks if len(normal_peaks) else raw_peaks, 99))
+    ewma_scale = max(p99_peak / -math.log(1.0 - ANOMALY_THRESHOLD), 1.0)
+    scores = np.array([ewma_mad_score(fv, scale=ewma_scale) for fv in fvs], dtype=np.float64)
+    preds = (scores >= ANOMALY_THRESHOLD).astype(int)
+    ap = float(average_precision_score(labels, scores)) if labels.sum() else 0.0
+    fpr = float(np.mean(preds[labels == 0])) if (labels == 0).sum() else 0.0
+    rec = float(np.mean(preds[labels == 1])) if labels.sum() else 0.0
+    return ewma_scale, {
+        "ewma_mad_val_pr_auc": round(ap, 4),
+        "ewma_mad_val_fpr": round(fpr, 4),
+        "ewma_mad_val_recall": round(rec, 4),
+    }
 
 
 def create_sequences(data: np.ndarray, seq_len: int = SEQ_LEN) -> np.ndarray:
@@ -251,7 +346,7 @@ def _build_per_service_sequences(
 
 def _build_lstm_class():
     import torch
-    import torch.nn as nn
+    from torch import nn
 
     class LSTMAutoencoder(nn.Module):
         def __init__(self, input_dim: int = 11, hidden_dim: int = 32) -> None:
@@ -274,26 +369,44 @@ def train_and_export(
     n_trials: int = 15,
     epochs: int = 20,
     seed: int = 42,
+    feature_version: str = "v1",
 ) -> dict[str, Any]:
     """Train StandardScaler, IsolationForest (Optuna), and PyTorch LSTM; export all to ONNX."""
     import optuna
     import torch
-    import torch.nn as nn
-    import torch.optim as optim
     from skl2onnx import convert_sklearn
     from skl2onnx.common.data_types import FloatTensorType
     from sklearn.ensemble import IsolationForest
     from sklearn.metrics import average_precision_score, f1_score
     from sklearn.preprocessing import StandardScaler
+    from torch import nn, optim
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     torch.manual_seed(seed)
     np.random.seed(seed)
 
-    train_records, y_train, val_records, y_val = load_split_telemetry(use_remote=use_remote)
+    win_sec = 120 if feature_version == "v2" else 60
+    train_records, y_train, val_records, y_val = load_split_telemetry(
+        use_remote=use_remote, feature_version=feature_version
+    )
     # Build features continuously per service to mirror live streaming, then split cleanly
-    X_train_raw = build_feature_matrix(train_records)
-    X_val_raw = build_feature_matrix(val_records)
+    X_train_raw = build_feature_matrix(
+        train_records, window_seconds=win_sec, feature_version=feature_version
+    )
+    X_val_raw = build_feature_matrix(
+        val_records, window_seconds=win_sec, feature_version=feature_version
+    )
+    feature_names = (
+        ScaleInvariantFeatureVector.feature_names()
+        if feature_version == "v2"
+        else FeatureVector.feature_names()
+    )
+    ewma_mad_scale = 4.0
+    ewma_metrics: dict[str, float] = {}
+    if feature_version == "v2":
+        ewma_mad_scale, ewma_metrics = _calibrate_ewma_mad_baseline(
+            val_records, y_val, window_seconds=win_sec
+        )
 
     # Fit scaler strictly on normal training rows when available
     normal_train = X_train_raw[y_train == 0]
@@ -412,9 +525,12 @@ def train_and_export(
     torch.onnx.export(lstm_cpu, dummy_input, str(output_dir / "lstm_v1.onnx"), **export_kwargs)
 
     metadata = {
-        "feature_names": FeatureVector.feature_names(),
+        "feature_version": feature_version,
+        "feature_names": feature_names,
+        "window_seconds": win_sec,
         "seq_len": SEQ_LEN,
         "anomaly_threshold": ANOMALY_THRESHOLD,
+        "ewma_mad_scale": round(ewma_mad_scale, 4),
         "lstm_mse_scale": round(lstm_mse_scale, 6),
         "if_decision_offset": round(if_decision_offset, 6),
         "if_decision_scale": round(if_decision_scale, 6),
@@ -427,6 +543,7 @@ def train_and_export(
             "lstm_val_pr_auc": round(lstm_ap, 4),
             "lstm_val_fpr": round(lstm_fpr, 4),
             "lstm_val_recall": round(lstm_recall, 4),
+            **ewma_metrics,
         },
     }
     (output_dir / "model_metadata.json").write_text(
@@ -440,7 +557,8 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--n-trials", type=int, default=15)
-    parser.add_argument("--offline", action="store_true", help="Skip NAB download and use synthetic data")
+    parser.add_argument("--feature-version", choices=("v1", "v2"), default="v1")
+    parser.add_argument("--offline", action="store_true", help="Skip NAB/SMD downloads")
     args = parser.parse_args()
 
     out_dir = args.output_dir or resolve_default_output_dir()
@@ -449,6 +567,7 @@ def main() -> None:
         use_remote=not args.offline,
         n_trials=args.n_trials,
         epochs=args.epochs,
+        feature_version=args.feature_version,
     )
     print(f"Exported ONNX artifacts to {out_dir}")
     print(json.dumps(meta, indent=2))

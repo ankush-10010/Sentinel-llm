@@ -1,0 +1,163 @@
+{
+    "metrics": {
+        "http_req_duration{expected_response:true}": {
+            "avg": 13.936996238299313,
+            "min": 0,
+            "med": 7.9387,
+            "max": 207.183,
+            "p(90)": 34.15508,
+            "p(95)": 47.42237999999995
+        },
+        "iteration_duration": {
+            "avg": 66.07026577376607,
+            "min": 50.145,
+            "med": 59.506,
+            "max": 344.7329,
+            "p(90)": 88.8657,
+            "p(95)": 101.60898499999999
+        },
+        "http_reqs": {
+            "count": 68018,
+            "rate": 850.0177720423093
+        },
+        "http_req_duration": {
+            "avg": 15.647886000764444,
+            "min": 0,
+            "med": 9.097850000000001,
+            "max": 294.5255,
+            "p(90)": 38.388,
+            "p(95)": 51.12186499999999
+        },
+        "checks": {
+            "passes": 68018,
+            "fails": 0,
+            "value": 1
+        },
+        "data_received": {
+            "count": 21273589,
+            "rate": 265855.04903295863
+        },
+        "http_req_tls_handshaking": {
+            "med": 0,
+            "max": 0,
+            "p(90)": 0,
+            "p(95)": 0,
+            "avg": 0,
+            "min": 0
+        },
+        "http_req_blocked": {
+            "avg": 0.0009545914316798501,
+            "min": 0,
+            "med": 0,
+            "max": 12.9598,
+            "p(90)": 0,
+            "p(95)": 0
+        },
+        "http_req_connecting": {
+            "min": 0,
+            "med": 0,
+            "max": 1.8919,
+            "p(90)": 0,
+            "p(95)": 0,
+            "avg": 0.0004988958805022199
+        },
+        "http_req_waiting": {
+            "med": 8.00465,
+            "max": 293.4312,
+            "p(90)": 35.394800000000004,
+            "p(95)": 48.11898999999994,
+            "avg": 14.285271947131779,
+            "min": 0
+        },
+        "vus": {
+            "value": 1,
+            "min": 1,
+            "max": 119
+        },
+        "server_5xx_rate": {
+            "fails": 68018,
+            "passes": 0,
+            "thresholds": {
+                "rate<0.01": false
+            },
+            "value": 0
+        },
+        "http_req_sending": {
+            "max": 1.6645,
+            "p(90)": 0,
+            "p(95)": 0,
+            "avg": 0.0011724837543003333,
+            "min": 0,
+            "med": 0
+        },
+        "http_req_receiving": {
+            "med": 1.0073,
+            "max": 44.1677,
+            "p(90)": 3.2492,
+            "p(95)": 4.1364,
+            "avg": 1.3614415698785682,
+            "min": 0
+        },
+        "iterations": {
+            "count": 68018,
+            "rate": 850.0177720423093
+        },
+        "vus_max": {
+            "max": 120,
+            "value": 120,
+            "min": 120
+        },
+        "http_req_failed": {
+            "fails": 34293,
+            "passes": 33725,
+            "value": 0.49582463465553234
+        },
+        "data_sent": {
+            "count": 7017698,
+            "rate": 87699.8444356754
+        }
+    },
+    "root_group": {
+        "name": "",
+        "path": "",
+        "id": "d41d8cd98f00b204e9800998ecf8427e",
+        "groups": {},
+        "checks": {
+            "anomalies ok": {
+                "fails": 0,
+                "name": "anomalies ok",
+                "path": "::anomalies ok",
+                "id": "da8be700785a806027f1f8391011d2a2",
+                "passes": 17213
+            },
+            "invalid mode rejected 422": {
+                "name": "invalid mode rejected 422",
+                "path": "::invalid mode rejected 422",
+                "id": "e4056e3993daf9897d0e8aa4edb34d19",
+                "passes": 10197,
+                "fails": 0
+            },
+            "health ok": {
+                "name": "health ok",
+                "path": "::health ok",
+                "id": "c42ae2f6b425daab202696e0780b9a01",
+                "passes": 17080,
+                "fails": 0
+            },
+            "missing incident returns 404": {
+                "name": "missing incident returns 404",
+                "path": "::missing incident returns 404",
+                "id": "674ae64bdbe8bebe7da64786b19ec579",
+                "passes": 13561,
+                "fails": 0
+            },
+            "invalid bucket rejected 422": {
+                "passes": 9967,
+                "fails": 0,
+                "name": "invalid bucket rejected 422",
+                "path": "::invalid bucket rejected 422",
+                "id": "fa1a209d82d81d051ed9ff0bb5f1ab03"
+            }
+        }
+    }
+}

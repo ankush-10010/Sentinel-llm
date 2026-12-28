@@ -1,0 +1,85 @@
+{
+  "metrics": {
+    "ec2_cpu_utilization_5f5533": {
+      "dataset": "ec2_cpu_utilization_5f5533",
+      "feature_version": "v2",
+      "rows": 4032,
+      "anomaly_rate": 0.0997,
+      "isolation_forest": {
+        "pr_auc": 0.1128,
+        "fpr_at_0_65": 0.0,
+        "recall_at_0_65": 0.0,
+        "recall_at_1pct_fpr_tie_free": 0.0174,
+        "fraction_tied_at_1": 0.0
+      },
+      "lstm": {
+        "pr_auc": 0.1235,
+        "fpr_at_0_65": 0.0,
+        "recall_at_0_65": 0.0,
+        "recall_at_1pct_fpr_tie_free": 0.0373,
+        "fraction_tied_at_1": 0.0
+      },
+      "ewma_mad_v1": {
+        "pr_auc": 0.1128,
+        "fpr_at_0_65": 0.0,
+        "recall_at_0_65": 0.0,
+        "recall_at_1pct_fpr_tie_free": 0.0199,
+        "fraction_tied_at_1": 0.0
+      }
+    },
+    "rds_cpu_utilization_e47b3b": {
+      "dataset": "rds_cpu_utilization_e47b3b",
+      "feature_version": "v2",
+      "rows": 4032,
+      "anomaly_rate": 0.0997,
+      "isolation_forest": {
+        "pr_auc": 0.2558,
+        "fpr_at_0_65": 0.0,
+        "recall_at_0_65": 0.005,
+        "recall_at_1pct_fpr_tie_free": 0.1169,
+        "fraction_tied_at_1": 0.0
+      },
+      "lstm": {
+        "pr_auc": 0.2333,
+        "fpr_at_0_65": 0.0,
+        "recall_at_0_65": 0.0,
+        "recall_at_1pct_fpr_tie_free": 0.1368,
+        "fraction_tied_at_1": 0.0
+      },
+      "ewma_mad_v1": {
+        "pr_auc": 0.2848,
+        "fpr_at_0_65": 0.0,
+        "recall_at_0_65": 0.005,
+        "recall_at_1pct_fpr_tie_free": 0.1169,
+        "fraction_tied_at_1": 0.0
+      }
+    },
+    "smd_machine_1_1": {
+      "dataset": "smd_machine_1_1",
+      "feature_version": "v2",
+      "rows": 28479,
+      "anomaly_rate": 0.0946,
+      "isolation_forest": {
+        "pr_auc": 0.2366,
+        "fpr_at_0_65": 0.0055,
+        "recall_at_0_65": 0.0553,
+        "recall_at_1pct_fpr_tie_free": 0.121,
+        "fraction_tied_at_1": 0.0
+      },
+      "lstm": {
+        "pr_auc": 0.2479,
+        "fpr_at_0_65": 0.0003,
+        "recall_at_0_65": 0.0052,
+        "recall_at_1pct_fpr_tie_free": 0.0865,
+        "fraction_tied_at_1": 0.0
+      },
+      "ewma_mad_v1": {
+        "pr_auc": 0.2103,
+        "fpr_at_0_65": 0.0189,
+        "recall_at_0_65": 0.1062,
+        "recall_at_1pct_fpr_tie_free": 0.1062,
+        "fraction_tied_at_1": 0.0
+      }
+    }
+  }
+}

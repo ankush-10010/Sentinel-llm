@@ -3,18 +3,23 @@ import { api } from '../api';
 
 export default function AnomaliesPage() {
   const [rows, setRows] = useState([]);
+  const [fpIds, setFpIds] = useState(new Set());
   const [serviceFilter, setServiceFilter] = useState('');
   const [unackedOnly, setUnackedOnly] = useState(false);
   const [error, setError] = useState('');
 
   const load = useCallback(async () => {
     try {
-      const data = await api.listAnomalies({
-        limit: 100,
-        service_id: serviceFilter.trim(),
-        unacked_only: unackedOnly ? 'true' : '',
-      });
+      const [data, fbData] = await Promise.all([
+        api.listAnomalies({
+          limit: 100,
+          service_id: serviceFilter.trim(),
+          unacked_only: unackedOnly ? 'true' : '',
+        }),
+        api.listFeedback({ event_type: 'anomaly', limit: 500 }).catch(() => []),
+      ]);
       setRows(data);
+      setFpIds(new Set(fbData.filter((f) => f.is_false_positive).map((f) => f.event_id)));
       setError('');
     } catch (err) {
       setError(err.message);
@@ -35,12 +40,28 @@ export default function AnomaliesPage() {
     }
   };
 
+  const handleToggleFP = async (row) => {
+    const nextValue = !fpIds.has(row.id);
+    try {
+      await api.submitFeedback({
+        event_type: 'anomaly',
+        event_id: row.id,
+        service_id: row.service_id,
+        predicted_label: row.model_version || 'metric_anomaly',
+        is_false_positive: nextValue,
+      });
+      await load();
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
   return (
     <div className="page">
       <div className="page-header">
         <div>
           <h1>Metric Anomalies</h1>
-          <p className="muted">Scores from threshold_v1, isolation_forest_v1, and lstm_v1</p>
+          <p className="muted">Scores from threshold_v1, isolation_forest_v1, ewma_mad_v1, and lstm_v1</p>
         </div>
         <div className="filter-bar">
           <input
@@ -90,13 +111,22 @@ export default function AnomaliesPage() {
                   {typeof r.details === 'string' ? r.details : JSON.stringify(r.details)}
                 </td>
                 <td>
-                  {r.acknowledged ? (
-                    <span className="pill pill-green">Acked</span>
-                  ) : (
-                    <button className="btn btn-sm" onClick={() => handleAck(r.id)}>
-                      Acknowledge
+                  <div className="btn-row">
+                    {r.acknowledged ? (
+                      <span className="pill pill-green">Acked</span>
+                    ) : (
+                      <button className="btn btn-sm" onClick={() => handleAck(r.id)}>
+                        Acknowledge
+                      </button>
+                    )}
+                    <button
+                      className={`btn btn-sm ${fpIds.has(r.id) ? 'btn-danger' : ''}`}
+                      onClick={() => handleToggleFP(r)}
+                      title="Save operator label for hard-negative retraining"
+                    >
+                      {fpIds.has(r.id) ? 'FP Marked' : 'False Positive'}
                     </button>
-                  )}
+                  </div>
                 </td>
               </tr>
             ))}

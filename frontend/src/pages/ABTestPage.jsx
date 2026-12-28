@@ -51,7 +51,7 @@ export default function ABTestPage() {
       <div className="page-header">
         <div>
           <h1>A/B Model Comparison</h1>
-          <p className="muted">Deterministic CRC32 split: isolation_forest_v1 vs lstm_v1</p>
+          <p className="muted">Deterministic CRC32 split: isolation_forest_v1 vs ewma_mad_v1 (or lstm_v1)</p>
         </div>
         <div className="filter-bar">
           <select
@@ -108,6 +108,12 @@ export default function ABTestPage() {
                 type="monotone"
                 dataKey="lstm_v1"
                 stroke="#3b82f6"
+                dot={false}
+              />
+              <Line
+                type="monotone"
+                dataKey="ewma_mad_v1"
+                stroke="#10b981"
                 dot={false}
               />
             </LineChart>

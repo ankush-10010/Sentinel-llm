@@ -227,3 +227,47 @@ def test_late_out_of_order_event_does_not_evict_newer_alerts():
     assert mid_correlated is not None
     assert mid_correlated[0] == "create"
     assert mid_correlated[1]["incident_kind"] == "provider_timeout_latency"
+
+
+def test_untraced_background_toxicity_does_not_contaminate_traced_incident():
+    buf = CorrelationBuffer(window_seconds=30.0, dedup_ttl_seconds=60.0)
+    buf.ingest(
+        "guardrail-events",
+        {
+            "service_id": "svc-mix",
+            "timestamp": 1000.0,
+            "event_type": "guardrail",
+            "label": "toxicity",
+            "confidence": 0.99,
+            "model_version": "distilbert_guardrail_int8",
+        },
+    )
+    buf.ingest(
+        "guardrail-events",
+        {
+            "service_id": "svc-mix",
+            "trace_id": "tr-inj-42",
+            "timestamp": 1002.0,
+            "event_type": "guardrail",
+            "label": "prompt_injection",
+            "confidence": 0.92,
+            "model_version": "distilbert_guardrail_int8",
+        },
+    )
+    correlated = buf.ingest(
+        "anomaly-events",
+        {
+            "service_id": "svc-mix",
+            "trace_id": "tr-inj-42",
+            "timestamp": 1004.0,
+            "event_type": "metric",
+            "anomaly_score": 0.91,
+            "model_version": "isolation_forest_v1",
+        },
+    )
+    assert correlated is not None
+    _, candidate = correlated
+    assert candidate["incident_kind"] == "prompt_injection_attack"
+    assert candidate["evidence"]["shared_trace_id"] is True
+    assert candidate["evidence"]["unmatched_background_excluded"] >= 1
+    assert candidate["event_count"] == 2

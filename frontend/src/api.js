@@ -57,6 +57,10 @@ export const api = {
     request(`/api/v1/ab-test/timeline${buildQuery({ bucket_minutes: bucketMinutes })}`),
 
   listLogs: (params = {}) => request(`/api/v1/logs/${buildQuery(params)}`),
+
+  listFeedback: (params = {}) => request(`/api/v1/feedback/${buildQuery(params)}`),
+  submitFeedback: (payload) =>
+    request('/api/v1/feedback/', { method: 'POST', body: JSON.stringify(payload) }),
 };
 
 export function eventKey(evt) {

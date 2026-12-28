@@ -287,3 +287,44 @@ async def test_metrics_and_traceparent_headers(client: AsyncClient, mock_db):
     invalid = await client.get("/api/v1/ab-test/timeline?bucket_minutes=0")
     assert invalid.status_code == 422
     mock_db.fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_feedback_endpoints(client: AsyncClient, mock_db):
+    now = datetime.now(UTC).isoformat()
+    mock_db.fetchrow.return_value = {
+        "id": 1,
+        "event_type": "guardrail",
+        "event_id": 42,
+        "service_id": "svc-01",
+        "predicted_label": "pii_leak",
+        "is_false_positive": True,
+        "notes": "harmless log line",
+        "created_at": now,
+    }
+    post_resp = await client.post(
+        "/api/v1/feedback/",
+        json={
+            "event_type": "guardrail",
+            "event_id": 42,
+            "service_id": "svc-01",
+            "predicted_label": "pii_leak",
+            "is_false_positive": True,
+            "notes": "harmless log line",
+        },
+    )
+    assert post_resp.status_code == 200
+    assert post_resp.json()["is_false_positive"] is True
+
+    mock_db.fetch.return_value = [mock_db.fetchrow.return_value]
+    list_all = await client.get("/api/v1/feedback/")
+    assert list_all.status_code == 200
+    assert len(list_all.json()) == 1
+
+    list_filtered = await client.get("/api/v1/feedback/?event_type=guardrail")
+    assert list_filtered.status_code == 200
+    assert list_filtered.json()[0]["event_id"] == 42
+
+    exp = await client.get("/api/v1/feedback/export?event_type=guardrail")
+    assert exp.status_code == 200
+    assert '"predicted_label": "pii_leak"' in exp.text
