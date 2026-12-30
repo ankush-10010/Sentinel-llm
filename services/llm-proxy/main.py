@@ -236,7 +236,13 @@ async def chat_completions(req: ChatRequest):
         mitigations.append(f"scale_hint:{controls['scale_hint']}")
 
     prompt_text = " ".join(m.content for m in req.messages)
+    user_text = " ".join(m.content for m in req.messages if m.role == "user") or prompt_text
     safe_prompt = mask_pii(prompt_text) if strict_mask else prompt_text
+    safe_user_prompt = mask_pii(user_text) if strict_mask else user_text
+    outbound_messages = [
+        {"role": m.role, "content": mask_pii(m.content) if strict_mask else m.content}
+        for m in req.messages
+    ]
 
     if UPSTREAM_LLM_URL:
         headers = {"Content-Type": "application/json"}
@@ -248,15 +254,27 @@ async def chat_completions(req: ChatRequest):
                 headers=headers,
                 json={
                     "model": model_used,
-                    "messages": [{"role": m.role, "content": m.content} for m in req.messages],
+                    "messages": outbound_messages,
                     "max_tokens": req.max_tokens,
                 },
             )
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=resp.status_code,
+                    detail=f"Upstream LLM error ({resp.status_code}): {resp.text[:500]}",
+                )
             upstream_body = resp.json()
         reply_text = str(upstream_body["choices"][0]["message"]["content"])
-        tokens_in = int(upstream_body.get("usage", {}).get("prompt_tokens", max(16, len(prompt_text.split()) * 2)))
-        tokens_out = int(upstream_body.get("usage", {}).get("completion_tokens", max(8, len(reply_text.split()) * 2)))
+        tokens_in = int(
+            upstream_body.get("usage", {}).get(
+                "prompt_tokens", max(16, len(prompt_text.split()) * 2)
+            )
+        )
+        tokens_out = int(
+            upstream_body.get("usage", {}).get(
+                "completion_tokens", max(8, len(reply_text.split()) * 2)
+            )
+        )
     else:
         reply_text = f"[echo:{model_used}] Received {len(safe_prompt)} chars for {req.tenant_id}."
         tokens_in = max(16, len(prompt_text.split()) * 2)
@@ -295,7 +313,22 @@ async def chat_completions(req: ChatRequest):
             "service_id": SERVICE_ID,
             "timestamp": now,
             "level": "INFO",
-            "log_line": safe_prompt[:512],
+            "role": "user",
+            "log_line": safe_user_prompt[:512],
+            "true_label": "normal",
+            "trace_id": trace_id,
+            "tenant_id": req.tenant_id,
+        },
+        trace_id,
+    )
+    app.state.kafka.emit(
+        "raw-logs",
+        {
+            "service_id": SERVICE_ID,
+            "timestamp": time.time(),
+            "level": "INFO",
+            "role": "assistant",
+            "log_line": reply_text[:512],
             "true_label": "normal",
             "trace_id": trace_id,
             "tenant_id": req.tenant_id,

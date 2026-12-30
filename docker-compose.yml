@@ -92,6 +92,8 @@ services:
       context: ./services/llm-proxy
       dockerfile: Dockerfile
     container_name: sentinel-llm-proxy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "8080:8080"
     depends_on:
@@ -103,7 +105,8 @@ services:
       SERVICE_NAME: llm-proxy
       KAFKA_BROKER: kafka:29092
       REDIS_URL: redis://redis:6379
-      UPSTREAM_LLM_URL: ""          # set e.g. http://host.docker.internal:11434/v1 for Ollama
+      UPSTREAM_LLM_URL: "${UPSTREAM_LLM_URL:-}"    # set in gitignored .env (Ollama, Gemini, or Groq)
+      UPSTREAM_API_KEY: "${UPSTREAM_API_KEY:-}"    # set in gitignored .env (never commit keys)
 
   # ── Pipeline Consumers ────────────────────────────────────────────────────
   archiver-consumer:
