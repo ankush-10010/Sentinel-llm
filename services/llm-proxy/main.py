@@ -29,7 +29,13 @@ import redis.asyncio as aioredis
 from confluent_kafka import KafkaException, Producer
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+
+try:
+    from guardrail_prefilter import prefilter_log
+except ImportError:
+    prefilter_log = None  # type: ignore[assignment]
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] llm-proxy: %(message)s")
 logger = logging.getLogger(__name__)
@@ -39,6 +45,7 @@ KAFKA_BROKER = os.getenv("KAFKA_BROKER", "localhost:9092")
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 UPSTREAM_LLM_URL = os.getenv("UPSTREAM_LLM_URL", "").rstrip("/")
 UPSTREAM_API_KEY = os.getenv("UPSTREAM_API_KEY", "")
+INLINE_PREFILTER_MODE = os.getenv("INLINE_PREFILTER_MODE", "enforce").lower()
 
 MODEL_RATES = {
     "gpt-4o-mini": (0.00015, 0.0006),
@@ -237,6 +244,42 @@ async def chat_completions(req: ChatRequest):
 
     prompt_text = " ".join(m.content for m in req.messages)
     user_text = " ".join(m.content for m in req.messages if m.role == "user") or prompt_text
+
+    # Inline sub-ms pre-flight guardrail runs BEFORE any bytes leave for the upstream LLM
+    if INLINE_PREFILTER_MODE == "enforce" and prefilter_log is not None:
+        pre = prefilter_log(user_text)
+        if pre.decision == "flag" and pre.label == "prompt_injection":
+            mitigations.append(f"inline_block:{pre.reason}")
+            now = time.time()
+            app.state.kafka.emit(
+                "raw-logs",
+                {
+                    "service_id": SERVICE_ID,
+                    "timestamp": now,
+                    "level": "WARN",
+                    "role": "user",
+                    "blocked_inline": True,
+                    "log_line": user_text[:512],
+                    "true_label": "prompt_injection",
+                    "trace_id": trace_id,
+                    "tenant_id": req.tenant_id,
+                },
+                trace_id,
+            )
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": f"Blocked inline by SentinelAI prefilter ({pre.reason})",
+                    "label": pre.label,
+                    "reason": pre.reason,
+                    "trace_id": trace_id,
+                    "mitigations_applied": mitigations,
+                },
+            )
+        if pre.decision == "flag" and pre.label == "pii_leak":
+            strict_mask = True
+            mitigations.append(f"inline_pii_redact:{pre.reason}")
+
     safe_prompt = mask_pii(prompt_text) if strict_mask else prompt_text
     safe_user_prompt = mask_pii(user_text) if strict_mask else user_text
     outbound_messages = [

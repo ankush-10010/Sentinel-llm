@@ -27,6 +27,7 @@ import redis.asyncio as aioredis
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 try:
+    from pipeline.kafka_utils import DEFAULT_CONSUMER_METADATA_MAX_AGE_MS, ensure_topics
     from pipeline.observability import (
         EVENTS_PROCESSED,
         HEALING_ACTIONS_TOTAL,
@@ -36,6 +37,7 @@ try:
     )
     from pipeline.validation import decode_json_object, emit_to_dlq, validate_record
 except ImportError:
+    from kafka_utils import DEFAULT_CONSUMER_METADATA_MAX_AGE_MS, ensure_topics
     from observability import (
         EVENTS_PROCESSED,
         HEALING_ACTIONS_TOTAL,
@@ -450,12 +452,14 @@ async def run() -> None:
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
     await redis.setnx(REDIS_MODE_KEY, DEFAULT_HEALING_MODE)
 
+    ensure_topics(KAFKA_BROKER)
     consumer = Consumer(
         {
             "bootstrap.servers": KAFKA_BROKER,
             "group.id": "self-healing-engine-group",
             "auto.offset.reset": "latest",
             "enable.auto.commit": True,
+            "metadata.max.age.ms": DEFAULT_CONSUMER_METADATA_MAX_AGE_MS,
         }
     )
     producer = Producer({"bootstrap.servers": KAFKA_BROKER, "acks": "1"})

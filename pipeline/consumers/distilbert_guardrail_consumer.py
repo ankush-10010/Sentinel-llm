@@ -34,6 +34,7 @@ try:
         build_classifier_text,
         prefilter_log,
     )
+    from pipeline.kafka_utils import DEFAULT_CONSUMER_METADATA_MAX_AGE_MS, ensure_topics
     from pipeline.observability import (
         EVENTS_PROCESSED,
         GUARDRAIL_FLAGS,
@@ -50,6 +51,7 @@ except ImportError:
         build_classifier_text,
         prefilter_log,
     )
+    from kafka_utils import DEFAULT_CONSUMER_METADATA_MAX_AGE_MS, ensure_topics
     from observability import (
         EVENTS_PROCESSED,
         GUARDRAIL_FLAGS,
@@ -535,12 +537,14 @@ async def run() -> None:
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
     session, tokenizer = load_guardrail_artifacts(MODEL_DIR)
 
+    ensure_topics(KAFKA_BROKER)
     consumer = Consumer(
         {
             "bootstrap.servers": KAFKA_BROKER,
             "group.id": "distilbert-guardrail-group",
             "auto.offset.reset": "latest",
             "enable.auto.commit": True,
+            "metadata.max.age.ms": DEFAULT_CONSUMER_METADATA_MAX_AGE_MS,
         }
     )
     producer = Producer({"bootstrap.servers": KAFKA_BROKER, "acks": "1"})

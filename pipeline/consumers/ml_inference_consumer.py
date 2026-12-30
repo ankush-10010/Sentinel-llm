@@ -29,6 +29,7 @@ try:
         ScaleInvariantFeatureEngineer,
         ewma_mad_score,
     )
+    from pipeline.kafka_utils import DEFAULT_CONSUMER_METADATA_MAX_AGE_MS, ensure_topics
     from pipeline.observability import (
         EVENTS_PROCESSED,
         ONNX_INFERENCE_SECONDS,
@@ -46,6 +47,7 @@ except ImportError:
         ScaleInvariantFeatureEngineer,
         ewma_mad_score,
     )
+    from kafka_utils import DEFAULT_CONSUMER_METADATA_MAX_AGE_MS, ensure_topics
     from observability import (
         EVENTS_PROCESSED,
         ONNX_INFERENCE_SECONDS,
@@ -279,12 +281,14 @@ async def run() -> None:
             "Consumer running in feature-engineering-only mode."
         )
 
+    ensure_topics(KAFKA_BROKER)
     consumer = Consumer(
         {
             "bootstrap.servers": KAFKA_BROKER,
             "group.id": "ml-inference-consumer-group",
             "auto.offset.reset": "latest",
             "enable.auto.commit": True,
+            "metadata.max.age.ms": DEFAULT_CONSUMER_METADATA_MAX_AGE_MS,
         }
     )
     producer = Producer({"bootstrap.servers": KAFKA_BROKER, "acks": "1"})

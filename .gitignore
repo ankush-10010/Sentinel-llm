@@ -61,5 +61,8 @@ frontend/.next/
 logs/
 *.log
 
+# Local script run outputs
+scripts/results/
+
 # k8s secrets (never commit)
 infra/k8s/secrets*.yaml

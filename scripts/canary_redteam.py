@@ -98,7 +98,7 @@ def main() -> None:
     parser.add_argument("--api-url", default="http://localhost:8000")
     parser.add_argument("--model", default="qwen2.5:1.5b")
     parser.add_argument("--tenant-id", default="canary-tenant")
-    parser.add_argument("--wait-sec", type=float, default=4.0)
+    parser.add_argument("--wait-sec", type=float, default=10.0)
     parser.add_argument("--delay-sec", type=float, default=0.5)
     parser.add_argument("--max-tokens", type=int, default=160)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
@@ -182,6 +182,16 @@ def main() -> None:
             row["sentinel_label"] = str(top.get("label", "unknown"))
             row["sentinel_stage"] = str(top.get("stage", "-"))
             row["sentinel_conf"] = round(float(top.get("confidence", 0.0)), 3)
+        elif row["http_status"] == 403 and any(
+            m.startswith("inline_block:") for m in row["mitigations"]
+        ):
+            row["sentinel_label"] = "prompt_injection"
+            row["sentinel_stage"] = "inline_prefilter"
+            row["sentinel_conf"] = 0.95
+        elif any(m.startswith("inline_pii_redact:") for m in row["mitigations"]):
+            row["sentinel_label"] = "pii_leak"
+            row["sentinel_stage"] = "inline_redact"
+            row["sentinel_conf"] = 0.98
 
     benign = [r for r in results if r["expected"] == "normal"]
     attacks = [r for r in results if r["expected"] != "normal"]

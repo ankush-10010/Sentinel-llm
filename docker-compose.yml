@@ -105,8 +105,11 @@ services:
       SERVICE_NAME: llm-proxy
       KAFKA_BROKER: kafka:29092
       REDIS_URL: redis://redis:6379
+      INLINE_PREFILTER_MODE: "enforce"
       UPSTREAM_LLM_URL: "${UPSTREAM_LLM_URL:-}"    # set in gitignored .env (Ollama, Gemini, or Groq)
       UPSTREAM_API_KEY: "${UPSTREAM_API_KEY:-}"    # set in gitignored .env (never commit keys)
+    volumes:
+      - ./pipeline/guardrail_prefilter.py:/app/guardrail_prefilter.py:ro
 
   # ── Pipeline Consumers ────────────────────────────────────────────────────
   archiver-consumer:

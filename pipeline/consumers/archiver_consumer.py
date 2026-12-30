@@ -13,6 +13,7 @@ import asyncpg
 from confluent_kafka import Consumer, KafkaError, Producer
 
 try:
+    from pipeline.kafka_utils import DEFAULT_CONSUMER_METADATA_MAX_AGE_MS, ensure_topics
     from pipeline.observability import EVENTS_PROCESSED, start_metrics_server
     from pipeline.sinks.clickhouse_sink import ClickHouseSink
     from pipeline.validation import (
@@ -24,6 +25,7 @@ try:
         validate_record,
     )
 except ImportError:
+    from kafka_utils import DEFAULT_CONSUMER_METADATA_MAX_AGE_MS, ensure_topics
     from observability import EVENTS_PROCESSED, start_metrics_server
     from sinks.clickhouse_sink import ClickHouseSink
     from validation import (
@@ -245,6 +247,7 @@ async def run() -> None:
     if ch_sink.enabled:
         logger.info(f"ClickHouse dual-write sink enabled → {CLICKHOUSE_URL} ({CLICKHOUSE_DB})")
 
+    ensure_topics(KAFKA_BROKER)
     consumer = Consumer(
         {
             "bootstrap.servers": KAFKA_BROKER,
@@ -252,6 +255,7 @@ async def run() -> None:
             "auto.offset.reset": "earliest",
             "enable.auto.commit": True,
             "session.timeout.ms": 30_000,
+            "metadata.max.age.ms": DEFAULT_CONSUMER_METADATA_MAX_AGE_MS,
         }
     )
     producer = Producer({"bootstrap.servers": KAFKA_BROKER, "acks": "1"})

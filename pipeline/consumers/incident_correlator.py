@@ -23,6 +23,7 @@ import redis.asyncio as aioredis
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 try:
+    from pipeline.kafka_utils import DEFAULT_CONSUMER_METADATA_MAX_AGE_MS, ensure_topics
     from pipeline.observability import (
         EVENTS_PROCESSED,
         INCIDENT_TTD_SECONDS,
@@ -33,6 +34,7 @@ try:
     )
     from pipeline.validation import decode_json_object, emit_to_dlq, validate_record
 except ImportError:
+    from kafka_utils import DEFAULT_CONSUMER_METADATA_MAX_AGE_MS, ensure_topics
     from observability import (
         EVENTS_PROCESSED,
         INCIDENT_TTD_SECONDS,
@@ -532,12 +534,14 @@ async def run() -> None:
     redis = aioredis.from_url(REDIS_URL, decode_responses=True)
     correlator = CorrelationBuffer()
 
+    ensure_topics(KAFKA_BROKER)
     consumer = Consumer(
         {
             "bootstrap.servers": KAFKA_BROKER,
             "group.id": "incident-correlator-group",
             "auto.offset.reset": "latest",
             "enable.auto.commit": True,
+            "metadata.max.age.ms": DEFAULT_CONSUMER_METADATA_MAX_AGE_MS,
         }
     )
     producer = Producer({"bootstrap.servers": KAFKA_BROKER, "acks": "1"})
