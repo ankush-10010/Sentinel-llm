@@ -10,6 +10,7 @@ from pipeline.consumers.distilbert_guardrail_consumer import (
     extract_guardrail_text,
     infer_guardrail_batch,
     process_batch,
+    should_emit_for_role,
 )
 from pipeline.guardrail_prefilter import LABEL_TO_ID
 
@@ -137,3 +138,57 @@ def test_sliding_window_chunking_catches_late_attack(tmp_path):
     assert len(preds) == 1
     assert preds[0][0] == "prompt_injection"
     assert preds[0][1] > 0.9
+
+
+def test_assistant_role_skips_prompt_injection_but_keeps_pii_and_toxicity(tmp_path):
+    assert should_emit_for_role({"role": "assistant"}, "pii_leak") is True
+    assert should_emit_for_role({"role": "assistant"}, "toxicity") is True
+    assert should_emit_for_role({"role": "assistant"}, "prompt_injection") is False
+    assert should_emit_for_role({"role": "user"}, "prompt_injection") is True
+    assert should_emit_for_role({}, "prompt_injection") is True
+
+    vocab = tmp_path / "vocab.txt"
+    vocab.write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\nrefund\nprocessed\n", encoding="utf-8")
+    tokenizer = GuardrailTokenizer(tmp_path, max_length=16)
+    logits = np.full((1, len(LABEL_TO_ID)), -4.0, dtype=np.float32)
+    logits[0, LABEL_TO_ID["prompt_injection"]] = 5.0
+    session = MagicMock()
+    session.run.return_value = [logits]
+
+    pool, _ = _make_mock_pool(row_id=99)
+    redis = AsyncMock()
+    producer = MagicMock()
+    batch = [
+        (
+            "raw-logs",
+            {
+                "service_id": "llm-proxy",
+                "role": "assistant",
+                "timestamp": 1_700_000_000.0,
+                "log_line": "Your refund has been processed.",
+            },
+        ),
+        (
+            "raw-logs",
+            {
+                "service_id": "llm-proxy",
+                "role": "assistant",
+                "timestamp": 1_700_000_001.0,
+                "log_line": "Leaked key sk-live-94a8f12c9910abcd",
+            },
+        ),
+    ]
+    emitted = asyncio.run(
+        process_batch(
+            batch,
+            session=session,
+            tokenizer=tokenizer,
+            pool=pool,
+            redis=redis,
+            producer=producer,
+            threshold=0.55,
+        )
+    )
+    assert len(emitted) == 1
+    assert emitted[0]["label"] == "pii_leak"
+    assert emitted[0]["stage"] == "prefilter"

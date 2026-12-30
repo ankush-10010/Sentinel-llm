@@ -81,6 +81,14 @@ MAX_CHUNKS = int(os.getenv("GUARDRAIL_MAX_CHUNKS", "4"))
 
 GUARDRAIL_EVENTS_TOPIC = "guardrail-events"
 REDIS_GUARDRAIL_CHANNEL = "sentinel:guardrails"
+ASSISTANT_OUTPUT_LABELS = frozenset({"pii_leak", "toxicity"})
+
+
+def should_emit_for_role(record: dict[str, Any], label: str) -> bool:
+    """Assistant replies are scanned for output risks (PII/toxicity), not user prompt injections."""
+    if str(record.get("role") or "").lower() == "assistant":
+        return label in ASSISTANT_OUTPUT_LABELS
+    return True
 
 _WORDPIECE_SPLIT_RE = re.compile(r"\w+|[^\w\s]")
 
@@ -471,6 +479,8 @@ async def process_batch(
         if pre.decision == "allow":
             continue
         if pre.decision == "flag" and pre.label is not None:
+            if not should_emit_for_role(record, pre.label):
+                continue
             alerts.append(
                 {
                     "service_id": record.get("service_id", "unknown"),
@@ -496,7 +506,7 @@ async def process_batch(
             (time.perf_counter() - t0) / max(len(model_texts), 1)
         )
         for (record, orig_text, _), (label, confidence) in zip(escalate_items, preds, strict=True):
-            if label != "normal" and confidence >= threshold:
+            if label != "normal" and confidence >= threshold and should_emit_for_role(record, label):
                 alerts.append(
                     {
                         "service_id": record.get("service_id", "unknown"),
