@@ -237,8 +237,8 @@ jobs:
 
       - name: Run gitleaks on working tree
         run: |
-          docker run --rm -v "${{ github.workspace }}:/repo" \
-            zricethezav/gitleaks:v8.21.2 detect --source /repo --no-git --verbose
+          docker run --rm -w /repo -v "${{ github.workspace }}:/repo" \
+            zricethezav/gitleaks:v8.21.2 detect --source . --config .gitleaks.toml --no-git --verbose
 
   # ── Kubernetes manifest schema validation ────────────────────────────────
   k8s-validate:
