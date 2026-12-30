@@ -146,7 +146,7 @@ sequenceDiagram
     C->>P: Novel prompt / agent loop
     P->>L: Forward request
     P-->>K: raw-logs (role=user & role=assistant separate) + llm-telemetry
-    K->>G: DistilBERT INT8 (user inputs: all classes; assistant: PII/toxicity only)
+    K->>G: DistilBERT INT8 (user=all classes, assistant=PII/toxicity only)
     G->>K: guardrail-events
     K->>I: Fuse with anomaly-events (±30s, trace_id)
     I->>K: correlated-incidents (P1)
