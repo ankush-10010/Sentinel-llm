@@ -27,14 +27,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from ml.train_and_export import (  # noqa: E402
+from ml.train_and_export import (
     ANOMALY_THRESHOLD,
     SEQ_LEN,
     _build_per_service_sequences,
     build_feature_matrix,
     generate_synthetic_telemetry,
 )
-from pipeline.guardrail_prefilter import (  # noqa: E402
+from pipeline.guardrail_prefilter import (
     GUARDRAIL_LABELS,
     ID_TO_LABEL,
     LABEL_TO_ID,
@@ -171,7 +171,7 @@ def benchmark_metrics(model_dir: Path, use_remote: bool = True) -> dict[str, Any
         }
 
     return {
-        "rows_evaluated": int(len(y_true)),
+        "rows_evaluated": len(y_true),
         "anomaly_rate": round(float(np.mean(y_true)), 4),
         "isolation_forest": _stats(if_scores, if_preds, y_true),
         "lstm": _stats(lstm_scores, lstm_preds, y_seq),
@@ -295,7 +295,7 @@ def benchmark_guardrails(
             p99_norm = float(np.percentile(anom_prob[y_bin == 0], 99)) if (y_bin == 0).sum() else 1.0
 
             result["held_out_hf_test"] = {
-                "rows": int(len(y_true)),
+                "rows": len(y_true),
                 "macro_f1": round(float(f1_score(y_true, y_pred, average="macro", zero_division=0)), 4),
                 "anomaly_pr_auc": round(float(average_precision_score(y_bin, anom_prob)), 4),
                 "recall_at_1pct_fpr": round(float(np.mean(anom_prob[y_bin == 1] >= p99_norm)), 4),

@@ -30,7 +30,29 @@ jobs:
             --cov=pipeline \
             --cov-report=term-missing
 
-  # ── Integration tests (Postgres + Redis via services) ────────────────────
+  # ── LLM Proxy unit tests (inline prefilter, PII redaction, errors, 429) ──
+  llm-proxy-tests:
+    name: LLM Proxy Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install llm-proxy and test deps
+        run: pip install -r services/llm-proxy/requirements.txt pytest pytest-asyncio
+
+      - name: Run llm-proxy unit tests
+        env:
+          PYTHONPATH: pipeline:services/llm-proxy
+        run: pytest services/llm-proxy/tests/ -v
+
+  # ── Integration tests (plain Postgres + Redis via services) ──────────────
   integration-tests:
     name: API Integration Tests
     runs-on: ubuntu-latest
@@ -81,7 +103,89 @@ jobs:
             --cov-report=term-missing \
             --cov-fail-under=80
 
-  # ── Linting ───────────────────────────────────────────────────────────────
+  # ── TimescaleDB hypertable & idempotency check ───────────────────────────
+  timescaledb-check:
+    name: TimescaleDB Check
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: timescale/timescaledb:latest-pg16
+        env:
+          POSTGRES_USER: sentinel
+          POSTGRES_PASSWORD: sentinel
+          POSTGRES_DB: sentinelai
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install API deps
+        run: pip install -r api/requirements.txt
+
+      - name: Verify TimescaleDB hypertables and idempotent migrations
+        env:
+          DATABASE_URL: postgresql://sentinel:sentinel@localhost:5432/sentinelai
+        run: |
+          python - <<'EOF'
+          import asyncio, os, asyncpg
+          from api.db import create_tables
+
+          async def main():
+              pool = await asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=1, max_size=2)
+              await create_tables(pool)
+              # Re-run to verify idempotency
+              await create_tables(pool)
+              async with pool.acquire() as conn:
+                  preload = await conn.fetchval("SHOW shared_preload_libraries")
+                  assert "timescaledb" in preload, f"Unexpected preload: {preload!r}"
+                  rows = await conn.fetch(
+                      "SELECT hypertable_name, compression_enabled "
+                      "FROM timescaledb_information.hypertables ORDER BY hypertable_name"
+                  )
+                  ht_map = {r["hypertable_name"]: r["compression_enabled"] for r in rows}
+                  assert ht_map.get("metrics_history") is True, ht_map
+                  assert "llm_telemetry" in ht_map, ht_map
+                  print("Verified TimescaleDB hypertables:", ht_map)
+              await pool.close()
+
+          asyncio.run(main())
+          EOF
+
+  # ── Frontend lint + production Vite build ────────────────────────────────
+  frontend-ci:
+    name: Frontend Lint & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install, lint, and build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run lint
+          npm run build
+
+  # ── Linting (full Python repo scope) ─────────────────────────────────────
   lint:
     name: Lint
     runs-on: ubuntu-latest
@@ -96,4 +200,55 @@ jobs:
         run: pip install ruff
 
       - name: Lint
-        run: ruff check api/ pipeline/ services/
+        run: >-
+          ruff check api/ pipeline/ services/ scripts/
+          ml/train_and_export.py ml/train_distilbert_guardrail.py
+          ml/eval/ ml/generators/
+
+  # ── Docker Compose & Dockerfile builds ───────────────────────────────────
+  docker-validate:
+    name: Docker Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yml
+        env:
+          UPSTREAM_LLM_URL: ""
+          UPSTREAM_API_KEY: ""
+        run: docker compose config -q
+
+      - name: Build service Docker images
+        run: |
+          docker build -t sentinel-api:ci ./api
+          docker build -t sentinel-pipeline:ci ./pipeline
+          docker build -t sentinel-llm-proxy:ci ./services/llm-proxy
+          docker build -t sentinel-mock-service:ci ./services/mock-service
+          docker build -t sentinel-frontend:ci ./frontend
+
+  # ── Secret scanning (no API keys / tokens in working tree) ───────────────
+  secret-scan:
+    name: Secret Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run gitleaks on working tree
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo" \
+            zricethezav/gitleaks:v8.21.2 detect --source /repo --no-git --verbose
+
+  # ── Kubernetes manifest schema validation ────────────────────────────────
+  k8s-validate:
+    name: K8s Manifest Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kubeconform and validate infra/k8s
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar -xz -C /tmp kubeconform
+          /tmp/kubeconform -strict -summary infra/k8s/*.yaml

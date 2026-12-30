@@ -1,0 +1,14 @@
+title = "SentinelAI gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow intentional synthetic secret fixtures in unit tests, red-team prompts, and generators."
+paths = [
+  '''^pipeline/tests/''',
+  '''^services/llm-proxy/tests/''',
+  '''^ml/eval/''',
+  '''^ml/generators/''',
+  '''^scripts/canary_prompts\.json$''',
+]
