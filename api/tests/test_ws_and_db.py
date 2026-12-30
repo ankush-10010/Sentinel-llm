@@ -14,6 +14,7 @@ from api.routers.ws import (
     CLIENT_QUEUE_MAXSIZE,
     _client_queues,
     _decode_pubsub_message,
+    _redis_pubsub_loop,
     broadcast_event,
     live_feed,
     stop_pubsub_listener,
@@ -163,5 +164,35 @@ def test_decode_pubsub_message_and_slow_client_eviction():
             broadcast_event({"seq": idx})
         assert q.qsize() == CLIENT_QUEUE_MAXSIZE
         assert q.get_nowait()["seq"] == 5
+    finally:
+        _client_queues.discard(q)
+
+
+@pytest.mark.asyncio
+async def test_redis_pubsub_loop_reconnects_after_redis_restart():
+    pubsub_1 = AsyncMock()
+    pubsub_1.get_message = AsyncMock(side_effect=ConnectionError("redis restarted"))
+
+    pubsub_2 = AsyncMock()
+    pubsub_2.get_message = AsyncMock(
+        side_effect=[
+            {"type": "message", "channel": "sentinel:incidents", "data": '{"id": 42}'},
+            asyncio.CancelledError(),
+        ]
+    )
+
+    redis_client = MagicMock()
+    redis_client.pubsub.side_effect = [pubsub_1, pubsub_2]
+
+    q: asyncio.Queue = asyncio.Queue(maxsize=CLIENT_QUEUE_MAXSIZE)
+    _client_queues.add(q)
+    try:
+        task = asyncio.create_task(_redis_pubsub_loop(redis_client, reconnect_delay_sec=0.01))
+        event = await asyncio.wait_for(q.get(), timeout=1.0)
+        await task
+        assert event == {"id": 42, "channel": "sentinel:incidents"}
+        assert redis_client.pubsub.call_count == 2
+        pubsub_1.aclose.assert_awaited_once()
+        pubsub_2.aclose.assert_awaited_once()
     finally:
         _client_queues.discard(q)

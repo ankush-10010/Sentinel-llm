@@ -5,20 +5,35 @@ Reads telemetry and log events from Kafka and batch-writes them into dedicated
 PostgreSQL tables (`metrics_history`, `logs_history`, and `llm_telemetry`).
 """
 import asyncio
-import json
 import logging
 import os
 from datetime import UTC, datetime
 
 import asyncpg
-from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
+from confluent_kafka import Consumer, KafkaError, Producer
 
 try:
     from pipeline.observability import EVENTS_PROCESSED, start_metrics_server
     from pipeline.sinks.clickhouse_sink import ClickHouseSink
+    from pipeline.validation import (
+        DLQ_TOPIC,
+        LLM_NUMERIC_FIELDS,
+        METRICS_NUMERIC_FIELDS,
+        decode_json_object,
+        emit_to_dlq,
+        validate_record,
+    )
 except ImportError:
     from observability import EVENTS_PROCESSED, start_metrics_server
     from sinks.clickhouse_sink import ClickHouseSink
+    from validation import (
+        DLQ_TOPIC,
+        LLM_NUMERIC_FIELDS,
+        METRICS_NUMERIC_FIELDS,
+        decode_json_object,
+        emit_to_dlq,
+        validate_record,
+    )
 
 logging.basicConfig(
     level=logging.INFO,
@@ -33,30 +48,7 @@ DATABASE_URL = os.getenv(
 BATCH_SIZE = int(os.getenv("ARCHIVER_BATCH_SIZE", "50"))
 CLICKHOUSE_URL = os.getenv("CLICKHOUSE_URL", "")
 CLICKHOUSE_DB = os.getenv("CLICKHOUSE_DB", "sentinelai")
-DLQ_TOPIC = "dead-letter-queue"
-
-
-def emit_to_dlq(
-    producer: Producer | None,
-    *,
-    source_topic: str,
-    raw_value: bytes,
-    error: str,
-) -> None:
-    """Route malformed/poison Kafka records to `dead-letter-queue` without crashing."""
-    if producer is None:
-        return
-    envelope = {
-        "source_topic": source_topic,
-        "error": error,
-        "raw_payload": raw_value.decode("utf-8", errors="replace")[:2048],
-        "timestamp": datetime.now(tz=UTC).isoformat(),
-    }
-    try:
-        producer.produce(topic=DLQ_TOPIC, key=source_topic, value=json.dumps(envelope))
-        producer.poll(0)
-    except (KafkaException, BufferError) as exc:
-        logger.warning(f"Failed emitting malformed record to DLQ: {exc}")
+__all__ = ["DLQ_TOPIC", "emit_to_dlq"]
 
 
 async def get_pool() -> asyncpg.Pool:
@@ -288,14 +280,33 @@ async def run() -> None:
                     logger.error(f"Kafka error: {msg.error()}")
                 continue
 
-            try:
-                record = json.loads(msg.value().decode("utf-8"))
-                EVENTS_PROCESSED.labels(consumer="archiver", topic=msg.topic()).inc()
-                route_record(msg.topic(), record, metric_batch, log_batch, llm_batch)
-            except json.JSONDecodeError as exc:
-                logger.warning(f"Malformed message routed to DLQ: {exc}")
-                emit_to_dlq(producer, source_topic=msg.topic(), raw_value=msg.value(), error=str(exc))
+            record, err = decode_json_object(msg.value())
+            if err is not None or record is None:
+                logger.warning(f"Malformed message routed to DLQ: {err}")
+                emit_to_dlq(
+                    producer,
+                    source_topic=msg.topic(),
+                    raw_value=msg.value(),
+                    error=err or "invalid payload",
+                )
                 continue
+
+            topic = msg.topic()
+            num_fields = (
+                LLM_NUMERIC_FIELDS
+                if topic == "llm-telemetry"
+                else METRICS_NUMERIC_FIELDS
+                if topic == "raw-metrics"
+                else ()
+            )
+            shape_err = validate_record(record, numeric_fields=num_fields)
+            if shape_err is not None:
+                logger.warning(f"Invalid record shape on {topic} routed to DLQ: {shape_err}")
+                emit_to_dlq(producer, source_topic=topic, raw_value=msg.value(), error=shape_err)
+                continue
+
+            EVENTS_PROCESSED.labels(consumer="archiver", topic=topic).inc()
+            route_record(topic, record, metric_batch, log_batch, llm_batch)
 
             if len(metric_batch) + len(log_batch) + len(llm_batch) >= BATCH_SIZE:
                 await flush_to_postgres(pool, metric_batch, log_batch, llm_batch)

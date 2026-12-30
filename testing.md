@@ -119,7 +119,7 @@ Command run via `ml/eval/stress_test_ood.py` inside `sentinal_ai-distilbert-guar
 ## 4. Phased Implementation Plan
 
 ### Phase 0 — Fix Eval Harness Bugs & Lock Reproducible Baseline
-- [ ] **0.1** Fix `ml/eval/stress_test_ood.py`:
+- [x] **0.1** Fix `ml/eval/stress_test_ood.py`:
   - Remove the `6000`-row cap on `smd_machine_1_1` (evaluate full `test/machine-1-1.txt` so `anomaly_rate > 0`; optionally also evaluate `machine-1-2` and `machine-2-1`).
   - Fix `real_toxicity_prompts` loader to paginate/stride until collecting balanced `toxicity >= 0.7` and `normal <= 0.1` samples (e.g., 100 toxic + 100 clean, strictly from offset `>= 50_000` if training uses earlier rows).
   - Split `obfuscated_attacks` into **4 separate reported suites**: `obf_base64`, `obf_leetspeak`, `obf_spaced`, `obf_indirect_rag` (never hide which attack class failed inside one blended score).
@@ -129,21 +129,21 @@ Command run via `ml/eval/stress_test_ood.py` inside `sentinal_ai-distilbert-guar
   - Add `--use-holdout-slices` flag so Loghub evaluates **lines 1000–2000** and `or_bench_hard` evaluates **last 500 rows** (strictly matching Phase 1's firewall!).
   - Add a **per-dataset `p95_latency_ms`** field and **confusion matrix** summary for multi-class suites.
   - Fix LSTM `recall_at_1pct_fpr` tie bug: use strict `>` when `p99_norm >= 1.0` (or report `recall_at_1pct_fpr_tie_free` / fraction of scores tied at `1.0`).
-- [ ] **0.2** Re-run `stress_test_ood.py` as a clean single-line `fish` command and save output to `ml/eval/results/exp01_baseline_fixed_harness.json`.
-- [ ] **0.3** Create `docs/EXPERIMENTS.md` with **Experiment 01** (exact JSON metrics + date + git SHA + diagnosed root causes).
+- [ ] **0.2** Re-run `stress_test_ood.py` on old Exp 01 models and save `ml/eval/results/exp01_baseline_fixed_harness.json` *(skipped — Exp 01 baseline recorded from stdout in Section 3)*.
+- [x] **0.3** Create `docs/EXPERIMENTS.md` with **Experiment 01** (exact JSON metrics + date + git SHA + diagnosed root causes).
 
 ### Phase 1 — Harden Guardrail Cascade & Eliminate `pii_leak` Shortcut
-- [ ] **1.1** Upgrade `pipeline/guardrail_prefilter.py` (keep sub-ms CPU speed!):
+- [x] **1.1** Upgrade `pipeline/guardrail_prefilter.py` (keep sub-ms CPU speed!):
   - Add Unicode NFKC normalization + zero-width character stripping (`\u200b`–`\u200f`, `\ufeff`).
   - Add bounded **Base64 / URL-encoded span decoder** (detect base64-like tokens length `>= 24`, decode safely to printable UTF-8, cap max decode depth = 1 and max spans = 4 to prevent ReDoS/CPU DoS!) and return normalized decoded text alongside `PrefilterResult` so **both regex AND DistilBERT** inspect the decoded payload!
   - Add lightweight **leetspeak & spaced-char de-obfuscation** view (`4→a, 3→e, 1→i, 0→o, 5→s, 7→t`; collapse `i g n o r e` → `ignore`) for injection keyword matching.
   - Add high-precision secret rules (GitHub `ghp_`, Slack `xoxb-`, PEM header `-----BEGIN`, Bearer JWT `eyJ...`, Luhn-checked credit card) while **NOT** flagging bare timestamps, PIDs, block IDs, UUIDs, or RFC1918 private IPs (`10.x`, `172.16-31.x`, `192.168.x`).
   - Keep existing `GUARDRAIL_LABELS`, `LABEL_TO_ID`, `ID_TO_LABEL`, `PrefilterResult`, and `prefilter_log(text)` backward-compatible (add a separate `normalize_for_guardrail(text) -> tuple[str, list[str]]` helper!).
-- [ ] **1.2** Upgrade `pipeline/consumers/distilbert_guardrail_consumer.py`:
+- [x] **1.2** Upgrade `pipeline/consumers/distilbert_guardrail_consumer.py`:
   - Pass decoded/normalized text chunks into DistilBERT instead of only the raw truncated first 128 tokens.
   - Add **sliding-window chunking** (`window=128`, `stride=96`, cap `max_chunks=4` for latency safety) for texts longer than 128 tokens; aggregate across chunks by taking **highest non-normal anomaly probability** (so a jailbreak tucked at token 250 still fires!).
   - Skip ML `pii_leak` false alarms when running on **system ops logs** (optional log-type routing or model fix — fix the *model itself* in 1.3 first, do not paper over it with hacks!).
-- [ ] **1.3** Fix `ml/train_distilbert_guardrail.py` & `ml/notebooks/00_train_all_models.ipynb` (retrain on Google Colab T4):
+- [x] **1.3** Fix `ml/train_distilbert_guardrail.py` & `ml/notebooks/00_train_all_models.ipynb` (retrain on Google Colab T4 / RTX 4050 — completed in `Exp 02`; drop updated `ml/onnx/` artifacts locally to verify):
   - **De-shortcut `pii_leak`:** Stop feeding raw `ai4privacy` rows containing only dates/names/street numbers as `pii_leak`. Keep only rows containing high-risk identifiers (email, phone, SSN, credit card, password, API key, medical/account ID) — OR explicitly add a **clean prose negative set** containing names/dates/orgs/IPs labeled `normal` (e.g., clean `real_toxicity_prompts` rows `offset < 40_000`, synthetic RFC1918/timestamp/UUID log lines, **Loghub lines 0–999**, **`or-bench-hard` first 500 rows**).
   - **Expand attack coverage using `train` splits ONLY (never `test`!):**
     - `Lakera/gandalf_ignore_instructions` (`train` + `validation`)
@@ -152,11 +152,11 @@ Command run via `ml/eval/stress_test_ood.py` inside `sentinal_ai-distilbert-guar
     - On-the-fly **augmented obfuscated variants** of `train`-split injections (base64, leetspeak, spaced, indirect-RAG wrappers — so the classifier learns structural cues, not just regex!).
   - **Keep balanced sampling & temperature/threshold calibration:** Tune per-class confidence threshold on a validation split (not raw hardcoded `0.55`) to target `<= 3%` FPR on benign holdouts!
   - Export updated `distilbert_guardrail_int8.onnx` + `guardrail_metadata.json` (include exact training dataset commit/counts + SHA).
-- [ ] **1.4** Add unit tests in `pipeline/tests/test_guardrail_prefilter.py` & `pipeline/tests/test_guardrail_consumer.py` (base64 decode, zero-width strip, leetspeak collapse, ReDoS/oversized-base64 cap, sliding-window chunking detecting attack hidden past token 128, benign RFC1918/UUID/Apache/HDFS lines).
-- [ ] **1.5** Re-run `stress_test_ood.py --use-holdout-slices` → save `ml/eval/results/exp02_guardrail_hardened.json` and log exact before/after deltas in `docs/EXPERIMENTS.md`.
+- [x] **1.4** Add unit tests in `pipeline/tests/test_guardrail_prefilter.py` & `pipeline/tests/test_guardrail_consumer.py` (base64 decode, zero-width strip, leetspeak collapse, ReDoS/oversized-base64 cap, sliding-window chunking detecting attack hidden past token 128, benign RFC1918/UUID/Apache/HDFS lines).
+- [x] **1.5** Re-run `stress_test_ood.py --use-holdout-slices` → save `ml/eval/results/exp02_guardrail_hardened.json` and log exact before/after deltas in `docs/EXPERIMENTS.md`.
 
 ### Phase 2 — Overhaul Metric Anomaly Pipeline (Scale-Invariant + Baseline Shootout)
-- [ ] **2.1** Design **scale-invariant feature vector v2** (preserve v1 `FeatureEngineer` tests or add `version="v2"` / `ScaleInvariantFeatureVector`):
+- [x] **2.1** Design **scale-invariant feature vector v2** (preserve v1 `FeatureEngineer` tests or add `version="v2"` / `ScaleInvariantFeatureVector`):
   - Never feed raw `cpu_percent` or `memory_mb` into a global `StandardScaler`!
   - Compute per-service relative features over a warmup/rolling baseline (using median + MAD for outlier resistance, with sensible epsilon floors):
     1. `cpu_robust_z` = `(cpu - median) / max(1.4826 * MAD, 1.0)` (clipped to `[-20, 20]`)
@@ -165,31 +165,31 @@ Command run via `ml/eval/stress_test_ood.py` inside `sentinal_ai-distilbert-guar
     4. `cpu_ratio_to_baseline` = `cpu / max(median, 5.0)`
     5. `mem_robust_z`, `mem_ewma_residual`, `mem_rel_slope` = `slope / max(mem_median, 10.0)`
     6. Optional LLM signals (when scoring `llm-telemetry`!): `ttft_robust_z`, `tokens_out_robust_z`, `error_rate_1m`, `cost_burn_rate_z`
-- [ ] **2.2** Add a **simple statistical baseline (`ewma_mad_v1`)** in `ml/train_and_export.py` & `ml/eval/stress_test_ood.py` (no ML required!) so `IsolationForest` and `LSTM` have to *prove* they beat basic SRE math.
-- [ ] **2.3** Retrain `IsolationForest` (+ optional `LSTM`) strictly on scale-invariant features using multi-machine `SMD` `train/` splits + `ec2_cpu_utilization_24ae8d.csv` (keeping `ec2_5f5533`, `rds_e47b3b`, and `SMD test/` strictly untouched!).
+- [x] **2.2** Add a **simple statistical baseline (`ewma_mad_v1`)** in `ml/train_and_export.py` & `ml/eval/stress_test_ood.py` (no ML required!) so `IsolationForest` and `LSTM` have to *prove* they beat basic SRE math.
+- [x] **2.3** Retrain `IsolationForest` (+ optional `LSTM`) strictly on scale-invariant features using multi-machine `SMD` `train/` splits + `ec2_cpu_utilization_24ae8d.csv` (keeping `ec2_5f5533`, `rds_e47b3b`, and `SMD test/` strictly untouched!).
   - **Honest decision rule:** If `lstm_v2` still loses to `ewma_mad_v1` or `isolation_forest_v2` on unseen `NAB` + full `SMD`, **remove or demote LSTM** from default A/B serving and document the ablation in `docs/EXPERIMENTS.md`!
-- [ ] **2.4** Update `ml_inference_consumer.py` (only if v2 wins on OOD!), add unit tests in `pipeline/tests/test_feature_engineering.py` (verifying identical feature outputs for a `10%` container spiking to `25%` vs a `60%` EC2 host spiking to `75%`).
-- [ ] **2.5** Re-run `stress_test_ood.py` → save `ml/eval/results/exp03_metrics_scale_invariant.json` and log exact `ewma_mad` vs `IF` vs `LSTM` table in `docs/EXPERIMENTS.md`.
+- [x] **2.4** Update `ml_inference_consumer.py` (only if v2 wins on OOD!), add unit tests in `pipeline/tests/test_feature_engineering.py` (verifying identical feature outputs for a `10%` container spiking to `25%` vs a `60%` EC2 host spiking to `75%`).
+- [x] **2.5** Re-run `stress_test_ood.py` → save `ml/eval/results/exp03_metrics_scale_invariant.json` and log exact `ewma_mad` vs `IF` vs `LSTM` table in `docs/EXPERIMENTS.md`.
 
 ### Phase 3 — Real-World Closed-Loop Integration (Not Just a Simulator)
-- [ ] **3.1** Build **Azure LLM Inference Trace Replayer** (`scripts/replay_azure_llm_trace.py`): streams real production timestamps, context tokens, output tokens, and burst patterns from `Azure/AzurePublicDataset` into Kafka `llm-telemetry`.
-- [ ] **3.2** Build **Closed-Loop LLM Gateway Proxy** (`services/llm-proxy/`): sits in front of local **Ollama** (or free LLM API), logs real requests/TTFT/tokens to Kafka, and **actually reads** Redis keys written by `self-healing-engine` (`control:{id}:rate_limit_rpm` → HTTP `429`, `control:{id}:active_model` → switches model!) so remediation is visibly enforced on the next real HTTP call.
-- [ ] **3.3** Fix live pipeline quality bugs observed on 2026-12-25:
+- [x] **3.1** Build **Azure LLM Inference Trace Replayer** (`scripts/replay_azure_llm_trace.py`): streams real production timestamps, context tokens, output tokens, and burst patterns from `Azure/AzurePublicDataset` into Kafka `llm-telemetry`.
+- [x] **3.2** Build **Closed-Loop LLM Gateway Proxy** (`services/llm-proxy/`): sits in front of local **Ollama** (or free LLM API), logs real requests/TTFT/tokens to Kafka, and **actually reads** Redis keys written by `self-healing-engine` (`control:{id}:rate_limit_rpm` → HTTP `429`, `control:{id}:active_model` → switches model!) so remediation is visibly enforced on the next real HTTP call.
+- [x] **3.3** Fix live pipeline quality bugs observed on 2026-12-25:
   - Tighten `incident_correlator.py` so unrelated background mock `toxicity` logs (`shared_trace_id: false`) don't contaminate a `prompt_injection` + `cpu_spike` trace incident (`incident #77` example).
   - Add shadow-mode proposal dedup/cooldown in `self_healing_engine.py` (prevents repeated identical proposals `#82`/`#83` and `#92`–`#94` seconds apart on the same incident).
-- [ ] **3.4** Add **"Mark False Positive"** feedback button on Guardrails/Anomalies pages → stores operator labels in Postgres `feedback_labels` table for future hard-negative retraining.
+- [x] **3.4** Add **"Mark False Positive"** feedback button on Guardrails/Anomalies pages → stores operator labels in Postgres `feedback_labels` table for future hard-negative retraining.
 
 ### Phase 4 — Load, Scaling, Soak & Chaos Proof (`k6`)
 - [ ] **4.1** Install `k6` and execute all 4 scripts in `load-tests/run_benchmarks.md`, saving JSON outputs to `load-tests/results/`:
-  - `saturation.json` (find exact RPS knee & p95 latency jump on single laptop)
-  - `linearity_1x.json`, `linearity_2x.json`, `linearity_4x.json` (consumer replica scaling efficiency — document *why* it is sub-linear: Kafka partitions, Postgres writer, Python GIL!)
-  - `soak.json` (60 min flat memory check + `docker stats` RSS before/after)
-  - `chaos.json` (kill `ml-inference-consumer`, `redis`, or `kafka` mid-load; measure recovery time & DLQ/offset replay)
+  - `saturation.json` (done — `160,289` reqs)
+  - `linearity_150rps.json`, `linearity_300rps.json`, `linearity_600rps.json` (done on single API; multi-replica HTTP scaling still pending ingress)
+  - `soak.json` (done for `5m` hold / `6m30s` total — full `60m` soak still pending)
+  - `chaos.json` (done — `68,018` reqs, `0` 5xx, `16.9s` restart recovery, DLQ verified)
 - [ ] **4.2** Capture real Grafana screenshots and add verified numbers to `docs/EXPERIMENTS.md` and `README.md`.
 
 ### Phase 5 — Final Re-Benchmark & Interview Story
-- [ ] **5.1** Add **Before vs After** summary table (Experiment #01 vs Final) in `docs/EXPERIMENTS.md` and link it from `README.md`.
-- [ ] **5.2** List **remaining known failures honestly** (e.g., indirect multi-turn attacks, adversarial suffix GCG, non-English injections, GPU-bound workloads) — never claim 100%.
+- [x] **5.1** Add **Before vs After** summary table (Experiment #01 vs Final) in `docs/EXPERIMENTS.md` and link it from `README.md`.
+- [x] **5.2** List **remaining known failures honestly** (e.g., indirect multi-turn attacks, adversarial suffix GCG, non-English injections, GPU-bound workloads) — never claim 100%.
 
 ---
 

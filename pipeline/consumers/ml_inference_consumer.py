@@ -34,6 +34,12 @@ try:
         ONNX_INFERENCE_SECONDS,
         start_metrics_server,
     )
+    from pipeline.validation import (
+        METRICS_NUMERIC_FIELDS,
+        decode_json_object,
+        emit_to_dlq,
+        validate_record,
+    )
 except ImportError:
     from feature_engineering import (
         FeatureEngineer,
@@ -44,6 +50,12 @@ except ImportError:
         EVENTS_PROCESSED,
         ONNX_INFERENCE_SECONDS,
         start_metrics_server,
+    )
+    from validation import (
+        METRICS_NUMERIC_FIELDS,
+        decode_json_object,
+        emit_to_dlq,
+        validate_record,
     )
 
 logging.basicConfig(
@@ -108,6 +120,21 @@ def ab_route(service_id: str, split_percent: int = AB_SPLIT_PERCENT) -> str:
     """Deterministic A/B routing using CRC32 (invariant across restarts)."""
     bucket = zlib.crc32(service_id.encode("utf-8")) % 100
     return "model_a" if bucket < split_percent else "model_b"
+
+
+def resolve_model_version(
+    model_variant: str,
+    *,
+    model_a_version: str,
+    model_b_version: str,
+    feature_version: str,
+) -> str:
+    """Return the actual model version that will run (never mislabel v1 LSTM as ewma_mad_v1)."""
+    if model_variant == "model_a":
+        return model_a_version
+    if model_b_version == "ewma_mad_v1" and feature_version != "v2":
+        return "lstm_v1"
+    return model_b_version
 
 
 def prepare_model_input(
@@ -229,6 +256,13 @@ async def run() -> None:
         if "if_decision_offset" in metadata
         else 0.0
     )
+    configured_model_a = os.getenv("MODEL_A_VERSION", "isolation_forest_v1")
+    configured_model_b = os.getenv("MODEL_B_VERSION", "lstm_v1")
+    if configured_model_b == "ewma_mad_v1" and feature_version != "v2":
+        logger.warning(
+            "MODEL_B_VERSION=ewma_mad_v1 requires feature_version=v2 metadata; "
+            "falling back to lstm_v1 labels until v2 model_metadata.json is installed."
+        )
     logger.info(
         f"Calibration loaded (feature_version={feature_version}, window={win_sec}s): "
         f"ewma_scale={ewma_scale} lstm_mse_scale={mse_scale} "
@@ -267,9 +301,22 @@ async def run() -> None:
                     logger.error(f"Kafka error: {msg.error()}")
                 continue
 
-            try:
-                metric = json.loads(msg.value().decode("utf-8"))
-            except json.JSONDecodeError:
+            metric, err = decode_json_object(msg.value())
+            if err is not None or metric is None:
+                emit_to_dlq(
+                    producer,
+                    source_topic=msg.topic(),
+                    raw_value=msg.value(),
+                    error=err or "invalid payload",
+                )
+                continue
+
+            shape_err = validate_record(metric, numeric_fields=METRICS_NUMERIC_FIELDS)
+            if shape_err is not None:
+                logger.warning(f"Invalid metric shape routed to DLQ: {shape_err}")
+                emit_to_dlq(
+                    producer, source_topic=msg.topic(), raw_value=msg.value(), error=shape_err
+                )
                 continue
 
             service_id = metric["service_id"]
@@ -280,10 +327,11 @@ async def run() -> None:
             seq_buf = _get_seq_buffer(seq_buffers, service_id)
 
             model_variant = ab_route(service_id)
-            model_version = (
-                os.getenv("MODEL_A_VERSION", "isolation_forest_v1")
-                if model_variant == "model_a"
-                else os.getenv("MODEL_B_VERSION", "lstm_v1")
+            model_version = resolve_model_version(
+                model_variant,
+                model_a_version=configured_model_a,
+                model_b_version=configured_model_b,
+                feature_version=feature_version,
             )
 
             if model_version == "ewma_mad_v1" and feature_version == "v2":

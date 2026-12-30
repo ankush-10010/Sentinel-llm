@@ -65,25 +65,53 @@ def _decode_pubsub_message(message: dict[str, Any]) -> dict[str, Any] | None:
     return parsed
 
 
-async def _redis_pubsub_loop(redis_client: Any) -> None:
-    """Subscribe to Sentinel Redis channels and fan out decoded alerts."""
-    pubsub = redis_client.pubsub()
-    await pubsub.subscribe(*PUBSUB_CHANNELS)
-    logger.info(f"WebSocket Redis Pub/Sub listener subscribed to {PUBSUB_CHANNELS}")
+async def _redis_pubsub_loop(
+    redis_client: Any,
+    *,
+    reconnect_delay_sec: float = 1.0,
+    max_backoff_sec: float = 30.0,
+) -> None:
+    """Subscribe to Sentinel Redis channels and reconnect automatically if Redis restarts."""
+    delay = reconnect_delay_sec
     try:
         while True:
-            msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-            if msg is not None:
-                payload = _decode_pubsub_message(msg)
-                if payload is not None:
-                    broadcast_event(payload)
-            else:
-                await asyncio.sleep(0.05)
+            pubsub = None
+            try:
+                pubsub = redis_client.pubsub()
+                await pubsub.subscribe(*PUBSUB_CHANNELS)
+                logger.info(f"WebSocket Redis Pub/Sub listener subscribed to {PUBSUB_CHANNELS}")
+                delay = reconnect_delay_sec
+                while True:
+                    msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                    if msg is not None:
+                        payload = _decode_pubsub_message(msg)
+                        if payload is not None:
+                            broadcast_event(payload)
+                    else:
+                        await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                logger.info("WebSocket Redis Pub/Sub listener stopping")
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "WebSocket Redis Pub/Sub connection lost (%s); reconnecting in %.1fs",
+                    exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2.0, max_backoff_sec)
+            finally:
+                if pubsub is not None:
+                    try:
+                        await pubsub.unsubscribe(*PUBSUB_CHANNELS)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Pub/Sub unsubscribe cleanup error: %s", exc)
+                    try:
+                        await pubsub.aclose()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Pub/Sub close cleanup error: %s", exc)
     except asyncio.CancelledError:
-        logger.info("WebSocket Redis Pub/Sub listener stopping")
-    finally:
-        await pubsub.unsubscribe(*PUBSUB_CHANNELS)
-        await pubsub.aclose()
+        pass
 
 
 def ensure_pubsub_listener(app: Any) -> None:

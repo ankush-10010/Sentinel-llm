@@ -15,6 +15,7 @@ from pipeline.consumers.ml_inference_consumer import (
     ab_route,
     compute_anomaly_score,
     prepare_model_input,
+    resolve_model_version,
     run_inference,
 )
 from pipeline.consumers.threshold_alerter import save_alert, should_emit_alert
@@ -163,6 +164,35 @@ class TestMLInferenceHelpers:
         assert first == second
         assert ab_route("any", split_percent=100) == "model_a"
         assert ab_route("any", split_percent=0) == "model_b"
+
+    def test_resolve_model_version_avoids_mislabeling_v1_as_ewma(self):
+        assert (
+            resolve_model_version(
+                "model_a",
+                model_a_version="isolation_forest_v1",
+                model_b_version="ewma_mad_v1",
+                feature_version="v1",
+            )
+            == "isolation_forest_v1"
+        )
+        assert (
+            resolve_model_version(
+                "model_b",
+                model_a_version="isolation_forest_v1",
+                model_b_version="ewma_mad_v1",
+                feature_version="v1",
+            )
+            == "lstm_v1"
+        )
+        assert (
+            resolve_model_version(
+                "model_b",
+                model_a_version="isolation_forest_v1",
+                model_b_version="ewma_mad_v1",
+                feature_version="v2",
+            )
+            == "ewma_mad_v1"
+        )
 
     def test_prepare_model_input_2d_and_3d_warmup(self):
         buf: deque[np.ndarray] = deque(maxlen=10)

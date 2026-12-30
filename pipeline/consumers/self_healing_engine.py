@@ -34,6 +34,7 @@ try:
         kafka_headers_for_trace,
         start_metrics_server,
     )
+    from pipeline.validation import decode_json_object, emit_to_dlq, validate_record
 except ImportError:
     from observability import (
         EVENTS_PROCESSED,
@@ -42,6 +43,7 @@ except ImportError:
         kafka_headers_for_trace,
         start_metrics_server,
     )
+    from validation import decode_json_object, emit_to_dlq, validate_record
 
 logging.basicConfig(
     level=logging.INFO,
@@ -473,9 +475,26 @@ async def run() -> None:
                     logger.error(f"Kafka error: {msg.error()}")
                 continue
 
-            try:
-                incident = json.loads(msg.value().decode("utf-8"))
-            except json.JSONDecodeError:
+            incident, err = decode_json_object(msg.value())
+            if err is not None or incident is None:
+                emit_to_dlq(
+                    producer,
+                    source_topic=msg.topic(),
+                    raw_value=msg.value(),
+                    error=err or "invalid payload",
+                )
+                continue
+
+            shape_err = validate_record(
+                incident, require_timestamp=False, allow_iso_timestamp=True
+            )
+            if shape_err is not None:
+                logger.warning(
+                    f"Invalid incident shape on {msg.topic()} routed to DLQ: {shape_err}"
+                )
+                emit_to_dlq(
+                    producer, source_topic=msg.topic(), raw_value=msg.value(), error=shape_err
+                )
                 continue
 
             if not incident.get("trace_id"):

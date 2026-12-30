@@ -22,8 +22,10 @@ from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 try:
     from pipeline.observability import EVENTS_PROCESSED, start_metrics_server
+    from pipeline.validation import decode_json_object, emit_to_dlq, validate_record
 except ImportError:
     from observability import EVENTS_PROCESSED, start_metrics_server
+    from validation import decode_json_object, emit_to_dlq, validate_record
 
 logging.basicConfig(
     level=logging.INFO,
@@ -139,15 +141,28 @@ async def run() -> None:
                     logger.error(f"Kafka error: {msg.error()}")
                 continue
 
-            try:
-                metric = json.loads(msg.value().decode("utf-8"))
-            except json.JSONDecodeError:
+            metric, err = decode_json_object(msg.value())
+            if err is not None or metric is None:
+                emit_to_dlq(
+                    producer,
+                    source_topic=msg.topic(),
+                    raw_value=msg.value(),
+                    error=err or "invalid payload",
+                )
+                continue
+
+            shape_err = validate_record(metric, numeric_fields=("cpu_percent", "memory_percent"))
+            if shape_err is not None:
+                logger.warning(f"Invalid metric shape routed to DLQ: {shape_err}")
+                emit_to_dlq(
+                    producer, source_topic=msg.topic(), raw_value=msg.value(), error=shape_err
+                )
                 continue
 
             EVENTS_PROCESSED.labels(consumer="threshold_alerter", topic="raw-metrics").inc()
 
-            cpu = metric.get("cpu_percent", 0)
-            mem = metric.get("memory_percent", 0)
+            cpu = float(metric.get("cpu_percent") or 0.0)
+            mem = float(metric.get("memory_percent") or 0.0)
 
             if cpu > CPU_THRESHOLD and await should_emit_alert(
                 redis, metric["service_id"], "cpu"

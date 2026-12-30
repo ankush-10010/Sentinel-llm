@@ -42,6 +42,7 @@ try:
         kafka_headers_for_trace,
         start_metrics_server,
     )
+    from pipeline.validation import decode_json_object, emit_to_dlq, validate_record
 except ImportError:
     from guardrail_prefilter import (
         ID_TO_LABEL,
@@ -57,6 +58,7 @@ except ImportError:
         kafka_headers_for_trace,
         start_metrics_server,
     )
+    from validation import decode_json_object, emit_to_dlq, validate_record
 
 logging.basicConfig(
     level=logging.INFO,
@@ -546,18 +548,35 @@ async def run() -> None:
                     if msg.error().code() != KafkaError._PARTITION_EOF:
                         logger.error(f"Kafka error: {msg.error()}")
                 else:
-                    try:
-                        record = json.loads(msg.value().decode("utf-8"))
-                        if not record.get("trace_id"):
-                            hdr_tid = extract_trace_id_from_kafka_headers(msg.headers())
-                            if hdr_tid:
-                                record["trace_id"] = hdr_tid
-                        EVENTS_PROCESSED.labels(
-                            consumer="distilbert_guardrail", topic=msg.topic()
-                        ).inc()
-                        batch.append((msg.topic(), record))
-                    except json.JSONDecodeError:
-                        pass
+                    record, err = decode_json_object(msg.value())
+                    if err is not None or record is None:
+                        emit_to_dlq(
+                            producer,
+                            source_topic=msg.topic(),
+                            raw_value=msg.value(),
+                            error=err or "invalid payload",
+                        )
+                    else:
+                        shape_err = validate_record(record, require_timestamp=False)
+                        if shape_err is not None:
+                            logger.warning(
+                                f"Invalid guardrail record shape on {msg.topic()}: {shape_err}"
+                            )
+                            emit_to_dlq(
+                                producer,
+                                source_topic=msg.topic(),
+                                raw_value=msg.value(),
+                                error=shape_err,
+                            )
+                        else:
+                            if not record.get("trace_id"):
+                                hdr_tid = extract_trace_id_from_kafka_headers(msg.headers())
+                                if hdr_tid:
+                                    record["trace_id"] = hdr_tid
+                            EVENTS_PROCESSED.labels(
+                                consumer="distilbert_guardrail", topic=msg.topic()
+                            ).inc()
+                            batch.append((msg.topic(), record))
 
             elapsed = time.monotonic() - batch_start
             if batch and (len(batch) >= BATCH_SIZE or elapsed >= BATCH_MAX_WAIT_SEC):
